@@ -31,10 +31,33 @@ function Field({ label, children, hint }: { label: string; children: React.React
   return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>;
 }
 
-export function SetsSettings({ draft, setDraft }: { draft: Settings; setDraft: (s: Settings) => void }) {
-  const [activeId, setActiveId] = useState(draft.sets[0]?.id ?? '');
+export function SetsSettings({
+  draft,
+  setDraft,
+  initialSetId,
+  onInitialSetConsumed,
+}: {
+  draft: Settings;
+  setDraft: (s: Settings) => void;
+  initialSetId?: string | null;
+  onInitialSetConsumed?: () => void;
+}) {
+  const [activeId, setActiveId] = useState(() =>
+    initialSetId && draft.sets.some(s => s.id === initialSetId)
+      ? initialSetId
+      : (draft.sets[0]?.id ?? ''),
+  );
   const [setQuery, setSetQuery] = useState('');
   const [toolQuery, setToolQuery] = useState('');
+
+  useEffect(() => {
+    if (!initialSetId) return;
+    if (draft.sets.some(s => s.id === initialSetId)) {
+      setActiveId(initialSetId);
+      setSetQuery('');
+      onInitialSetConsumed?.();
+    }
+  }, [initialSetId, draft.sets, onInitialSetConsumed]);
 
   useEffect(() => {
     if (!draft.sets.length) {

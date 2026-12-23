@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Popover } from '@base-ui/react/popover';
 import {
-  Activity, AlertTriangle, ArrowDownNarrowWide, ArrowDownWideNarrow, ArrowUpDown,
+  Activity, AlertTriangle, ArrowDownNarrowWide, ArrowDownWideNarrow, ArrowLeft, ArrowUpDown,
   Braces, Check, CheckCircle2, ChevronDown, Clock, Copy, Cpu, Download,
   FileText, FolderKanban, FolderOpen, Gauge, GitBranch, Layers, Loader2,
   Pencil, Pin, Plus, RefreshCw, Route, Search, Server, ShieldCheck,
@@ -22,6 +22,7 @@ import { ParamPromptDialog } from './ParamPromptDialog';
 import { LogsSettings, ToolLogsView } from './ToolLogsView';
 import { ToolsSettings } from './ToolsSettings';
 import { SetsSettings } from './SetsSettings';
+import { ProjectsSettings } from './ProjectsSettings';
 import { HostedAuthPrompt, NodeSwitcher } from './NodeSwitcher';
 import {
   DEFAULT_DESKTOP_CAPABILITIES, DEFAULT_HEADLESS_CAPABILITIES,
@@ -50,7 +51,10 @@ export default function App() {
   const changeSort=(next:ProjectSort)=>setSort(saveSort(next));
   const flipped:ProjectSort={...sort,dir:sort.dir==='asc'?'desc':'asc'};
   const [settingsSection,setSettingsSection]=useState('apps'),[selectedTask,setSelectedTask]=useState('');
-  const configureRuntime=()=>{setSettingsSection('runtime');setPage('settings');};
+  const [editProjectId,setEditProjectId]=useState<string|null>(null);
+  const [editFromHome,setEditFromHome]=useState(false);
+  const openProjectEditor=(projectId:string)=>{setEditProjectId(projectId);setEditFromHome(true);setSettingsSection('projects');setPage('settings');};
+  const configureRuntime=()=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection('runtime');setPage('settings');};
   const [nodes,setNodes]=useState<KernelNode[]>(()=>loadNodes());
   const [hostedWeb,setHostedWeb]=useState<HostedWebInfo|null>(null);
   const [activeNode,setActiveNodeState]=useState<KernelNode|null>(()=>{
@@ -101,6 +105,8 @@ export default function App() {
     setDeps(null);
     setSchedulesView(null);
     setConcurrencyView(null);
+    setEditProjectId(null);
+    setEditFromHome(false);
     initialized.current=false;
     setNodeVersion(v=>v+1);
   },[]);
@@ -180,7 +186,7 @@ export default function App() {
     const offs:(()=>void)[]=[];let disposed=false;
     const keep=(p:Promise<()=>void>)=>void p.then(unlisten=>{if(disposed)unlisten();else offs.push(unlisten);});
     keep(listen<UpdateView>('update-status',e=>setUpdate(e.payload)));
-    keep(listen<string>('open-settings',e=>{setSettingsSection(e.payload||'update');setPage('settings');}));
+    keep(listen<string>('open-settings',e=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection(e.payload||'update');setPage('settings');}));
     return()=>{disposed=true;offs.forEach(off=>off());};
   },[capabilities.updater,isHttp,isLocalNative]);
 
@@ -272,16 +278,19 @@ export default function App() {
     else{showNotice(`${projectLabel(p)} · 请求已受理，可在任务记录查看结果`);}
     return receipt;};
   const addLocal=async(body:LocalInput)=>{
-    const res=await api<Project|{taskId?:string}>('POST','/api/projects',body);
+    const res=await api<Project|{taskId?:string;projectId?:string}>('POST','/api/projects',body);
     setAdding(null);
     const maybeTask=(res as {taskId?:string}).taskId;
     if(maybeTask){
+      const newId=(res as {projectId?:string}).projectId;
+      if(newId&&page==='settings')setEditProjectId(newId);
       await refresh();
       showNotice('工程卡已创建，正在按放置计划分配槽位',maybeTask);
       setSelectedTask(maybeTask);setTaskPanel(true);
       return;
     }
     const p=res as Project;
+    if(page==='settings'&&p.id)setEditProjectId(p.id);
     if(!isSelfManaged(p))await syncPools(false);
     await refresh();
     setNotice(`已添加卡片 ${projectLabel(p)}`);
@@ -289,13 +298,26 @@ export default function App() {
   };
   const onBorrowed=(receipt:CopyReceipt)=>{
     setAdding(null);void refresh().catch(e=>setError(String(e)));
+    if(receipt.projectId&&page==='settings')setEditProjectId(receipt.projectId);
     showNotice(receipt.reused&&!receipt.taskId?'已有同名独立卡片，未额外占用槽位':'槽位分配请求已受理，可在任务记录查看进度',receipt.taskId??null);
     if(receipt.taskId){setSelectedTask(receipt.taskId);setTaskPanel(true);}
   };
-  const patchProject=(p:Project,body:unknown)=>guard(async()=>{await api('PATCH',`/api/projects/${p.id}`,body);await refresh();return true;});
-  const removeLocal=(p:Project)=>guard(async()=>{await api('DELETE',`/api/projects/${p.id}`);await refresh();setNotice(isPinnedSlot(p)?`已移除卡片 ${projectLabel(p)}，独占保护已解除且入口软链已清理`:`已移除卡片 ${projectLabel(p)}，目录与槽位未改动`);return true;});
+  const saveProject=async(p:Project,body:Record<string,unknown>)=>{
+    await api('PATCH',`/api/projects/${p.id}`,body);
+    await refresh();
+    const nextName=typeof body.name==='string'&&body.name.trim()?body.name.trim():p.name;
+    showNotice(`已保存卡片 ${projectLabel({...p,name:nextName})}`);
+    return true;
+  };
+  const removeProjectRaw=async(p:Project)=>{
+    await api('DELETE',`/api/projects/${p.id}`);
+    await refresh();
+    setNotice(isPinnedSlot(p)?`已移除卡片 ${projectLabel(p)}，独占保护已解除且入口软链已清理`:`已移除卡片 ${projectLabel(p)}，目录与槽位未改动`);
+    return true;
+  };
+  const removeLocal=(p:Project)=>guard(()=>removeProjectRaw(p));
   const removeApp=(id:string)=>guard(async()=>{await api('DELETE',`/api/settings/apps/${encodeURIComponent(id)}`);await refresh();setNotice('应用已删除，相关工程与项目集上的按钮已一并清理');return true;});
-  const openPools=()=>{setSettingsSection('pools');setPage('settings');};
+  const openPools=()=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection('pools');setPage('settings');};
   const copy=async(text:string)=>guard(async()=>{await navigator.clipboard.writeText(text);setNotice('路径已复制');});
   const live=tasks.filter(active);
   const liveCaptured=live.filter(t=>Boolean(t.logId));
@@ -313,7 +335,7 @@ export default function App() {
         <nav className="primary-nav" aria-label="主导航">
           <button type="button" className={page==='home'?'selected':''} aria-current={page==='home'?'page':undefined} onClick={()=>setPage('home')}>工程</button>
           <button type="button" className={page==='logs'?'selected':''} aria-current={page==='logs'?'page':undefined} onClick={()=>setPage('logs')}>工具日志{liveCaptured.length>0&&<span className="nav-count">{liveCaptured.length}</span>}</button>
-          <button type="button" className={page==='settings'?'selected':''} aria-current={page==='settings'?'page':undefined} aria-label="设置" onClick={()=>{if(page!=='settings')setSettingsSection(page==='logs'?'logs':'apps');setPage('settings');}}>设置</button>
+          <button type="button" className={page==='settings'?'selected':''} aria-current={page==='settings'?'page':undefined} aria-label="设置" onClick={()=>{if(page!=='settings'){setEditProjectId(null);setEditFromHome(false);setSettingsSection(page==='logs'?'logs':'apps');}setPage('settings');}}>设置</button>
         </nav>
       </div>
       <div className="header-actions">
@@ -347,7 +369,7 @@ export default function App() {
             {group.label&&<div className="group-heading"><h3>{group.parts.map((part,i)=><span key={part.key}>{i>0&&<i>·</i>}<small>{GROUP_KEYS.find(k=>k.id===part.key)?.label}</small>{part.label}</span>)}</h3><span className="group-count">{group.projects.length}</span></div>}
             <div className="project-list"><div className="list-head" aria-hidden="true"><span>工程</span><span>状态</span><span>打开</span><span>操作</span></div>
             {arrangeCopies(group.projects).map(p=><ProjectRow key={p.id} project={p} profiles={settings?.apps??[]} settings={settings} task={live.find(t=>t.projectId===p.id)} latestTask={tasks.find(t=>t.projectId===p.id&&t.action!=='inspect')} deps={deps} capabilities={capabilities} onViewTask={id=>{setSelectedTask(id);setTaskPanel(true)}}
-            onRun={(action,body)=>run(p,action,body)} onCopy={text=>void copy(text)} onSave={async body=>{await api('PATCH',`/api/projects/${p.id}`,body);await refresh();return true;}}
+            onRun={(action,body)=>run(p,action,body)} onCopy={text=>void copy(text)} onEdit={()=>openProjectEditor(p.id)}
             onClaimChanged={()=>refresh()}
             onDelete={()=>removeLocal(p)}
             onRetryBorrow={p.copyPending&&p.poolId&&settings?.pools.some(pool=>pool.id===p.poolId&&normalizeRoot(pool.root).toLowerCase()===normalizeRoot(p.poolRoot??'').toLowerCase())?
@@ -357,9 +379,9 @@ export default function App() {
               <div className="edit-actions">{settings?.pools.length?<Button onClick={()=>void guard(()=>refreshAll(true))}>同步工程池</Button>:<Button onClick={openPools}>登记工程池</Button>}<Button onClick={()=>setAdding({})}><Plus size={14}/>添加工程卡</Button></div></div>)}
         </div>
       </div>
-      :page==='logs'?<div className="logs-page-wrap"><ToolLogsView initialRunId={selectedLogId} onSelectConsumed={()=>setSelectedLogId(null)} onOpenSettings={()=>{setSettingsSection('logs');setPage('settings');}} onNotice={text=>showNotice(text)} onError={setError} onRerunStarted={id=>setSelectedLogId(id)} activeNode={activeNode} capabilities={capabilities} authRequired={authRequired}/></div>
+      :page==='logs'?<div className="logs-page-wrap"><ToolLogsView initialRunId={selectedLogId} onSelectConsumed={()=>setSelectedLogId(null)} onOpenSettings={()=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection('logs');setPage('settings');}} onNotice={text=>showNotice(text)} onError={setError} onRerunStarted={id=>setSelectedLogId(id)} activeNode={activeNode} capabilities={capabilities} authRequired={authRequired}/></div>
       :settings&&<SettingsPage key={`${activeNode?.id??'preview'}:${settingsSection}`} initialSection={settingsSection} value={settings} deps={deps} onDeps={depsAction} onSave={value=>guard(async()=>{const result=await api<{problems?:string[]}>('PUT','/api/settings',value);await refresh();showNotice(result?.problems?.length?`设置已保存；工程池同步提示：${result.problems.join('；')}`:'设置已保存');return true;})} onRemoveApp={removeApp} onError={setError} onNotice={text=>showNotice(text)}
-        locals={projects.filter(isSelfManaged)} projects={projects} onAddLocal={()=>setAdding({mode:'direct'})} onPatchLocal={patchProject} onRemoveLocal={removeLocal}
+        projects={projects} initialProjectId={editProjectId} onInitialProjectConsumed={()=>setEditProjectId(null)} onSaveProject={saveProject} onRemoveProject={removeProjectRaw} onAddProject={()=>setAdding({})} onCopy={text=>void copy(text)} fromHome={editFromHome} onBackToHome={()=>{setEditFromHome(false);setPage('home');}}
         schedulesView={schedulesView} concurrencyView={concurrencyView} onRunSchedule={id=>guard(async()=>{const receipt=await api<{taskId:string;logId?:string;count?:number}>('POST',`/api/schedules/${encodeURIComponent(id)}/run`,{});await refresh();showNotice((receipt.count??1)>1?`定时任务已提交 ${receipt.count} 个工程流水线，按并发配额并行推进`:'定时任务已受理，可在工具日志实时查看输出',receipt.logId??receipt.taskId);return receipt;})}
         onViewTask={id=>{const found=tasks.find(t=>t.id===id);if(found?.logId){openLog(found.logId);return;}setSelectedTask(id);setTaskPanel(true)}}
         update={update} onUpdate={(command:UpdateCommand)=>void guard(async()=>setUpdate(await updateCall(command)))}
@@ -522,8 +544,8 @@ function ProjectMoreToolsMenu({
   </Popover.Root>;
 }
 
-export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,capabilities=DEFAULT_DESKTOP_CAPABILITIES,onViewTask,onRun,onCopy,onSave,onClaimChanged,onDelete,onRetryBorrow}:{project:Project;profiles:Profile[];settings?:Settings|null;task?:Task;latestTask?:Task;deps?:DepsView|null;capabilities?:NodeCapabilities;onViewTask:(id:string)=>void;onRun:(action:string,body?:unknown)=>Promise<unknown>;onCopy:(t:string)=>void;onSave:(body:unknown)=>Promise<unknown>;onClaimChanged?:()=>Promise<unknown>;onDelete?:()=>Promise<unknown>;onRetryBorrow?:()=>void}) {
-  const [editing,setEditing]=useState(false),[draft,setDraft]=useState(p),[removedMetaKeys,setRemovedMetaKeys]=useState<string[]>([]),[confirmRelease,setConfirmRelease]=useState(false),[details,setDetails]=useState(false),[confirmDelete,setConfirmDelete]=useState(false),[confirmOnce,setConfirmOnce]=useState(''),[paramPromptId,setParamPromptId]=useState('');
+export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,capabilities=DEFAULT_DESKTOP_CAPABILITIES,onViewTask,onRun,onCopy,onEdit,onClaimChanged,onDelete,onRetryBorrow}:{project:Project;profiles:Profile[];settings?:Settings|null;task?:Task;latestTask?:Task;deps?:DepsView|null;capabilities?:NodeCapabilities;onViewTask:(id:string)=>void;onRun:(action:string,body?:unknown)=>Promise<unknown>;onCopy:(t:string)=>void;onEdit?:()=>void;onClaimChanged?:()=>Promise<unknown>;onDelete?:()=>Promise<unknown>;onRetryBorrow?:()=>void}) {
+  const [confirmRelease,setConfirmRelease]=useState(false),[details,setDetails]=useState(false),[confirmDelete,setConfirmDelete]=useState(false),[confirmOnce,setConfirmOnce]=useState(''),[paramPromptId,setParamPromptId]=useState('');
   const [claimPanel,setClaimPanel]=useState<'claim'|'update'|'unclaim'|''>(''),[claimSummary,setClaimSummary]=useState(''),[claimDetail,setClaimDetail]=useState(''),[claimRef,setClaimRef]=useState(''),[claimOwner,setClaimOwner]=useState(''),[claimTone,setClaimTone]=useState<'warn'|'info'|'ok'|'error'>('warn'),[claimForce,setClaimForce]=useState(false),[claimSaving,setClaimSaving]=useState(false),[claimError,setClaimError]=useState('');
   const local=isSelfManaged(p),git=isGit(p),vcs=projectVcs(p),pooled=!local,pinnedSlot=isPinnedSlot(p),title=projectLabel(p);
   const activeClaim=p.claim?.summary?p.claim:null;
@@ -570,7 +592,7 @@ export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,cap
       setClaimForce(false);
     }catch(e){setClaimError(String(e));}finally{setClaimSaving(false);}
   };
-  const [saving,setSaving]=useState(false),[editError,setEditError]=useState(''),[submitting,setSubmitting]=useState(false),[actionError,setActionError]=useState(''),[processes,setProcesses]=useState(false);
+  const [submitting,setSubmitting]=useState(false),[actionError,setActionError]=useState(''),[processes,setProcesses]=useState(false);
   const runAction=async(action:string,body?:unknown)=>{if(submitting||task)return false;setActionError('');setSubmitting(true);try{await onRun(action,body);return true;}catch(error){setActionError(String(error));return false;}finally{setSubmitting(false);}};
   const info=p.inspection;
   const fallbackPoolLink=pooled&&p.poolRoot?`${p.poolRoot}/work/${branchDirName(effectiveLinkName(p))}`:'';
@@ -591,7 +613,6 @@ export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,cap
   const trackedActive=activity?.trackedAppIds??p.occupancy?.appIds??[];
   const runningTools=Array.from(new Set([...(activity?.runningToolIds??trackedActive),...(busy&&activeTaskToolId?[activeTaskToolId]:[])]));
   const showOccupancy=activity?activity.showOccupancyBadge:!(local&&busy&&!p.occupancy&&!info.held);
-  const edit=()=>{setDraft({...structuredClone(p),claimable:Boolean(p.claimable),pinnedSlot:isPinnedSlot(p),linkName:p.linkName??(p.customName&&validLinkName(p.name)?p.name:'')});setRemovedMetaKeys([]);setEditError('');setEditing(true);};
   const hiddenIds=new Set(profiles.filter(a=>isProvider(a)||isInternal(a)).map(a=>a.id));
   const effectiveButtons=(p.effectiveButtons??p.buttons).filter(id=>!hiddenIds.has(id));
   const triggerApp=(id:string)=>{const profile=profiles.find(a=>a.id===id);if(hasInteractiveParams(profile)){setParamPromptId(id);return;}void runAction('open',{appId:id});};
@@ -637,33 +658,6 @@ export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,cap
   const canPrepare=caps?caps.canPrepare:(!ready&&pooled);
   const canRelease=caps?caps.canRelease:(pooled&&!pinnedSlot);
   const canRemove=caps?caps.canRemove:!!onDelete;
-
-  const trimmedDraftLink=(draft.linkName??'').trim();
-  const draftLinkInvalid=pooled&&trimmedDraftLink!==''&&!validLinkName(trimmedDraftLink);
-  const draftCopyMissingLink=pooled&&Boolean(p.copyId)&&trimmedDraftLink==='';
-  const draftPreviewLink=trimmedDraftLink||branchDirName(p.branch);
-
-  if(editing)return <article className="project-row editing" aria-label={title}>
-    <div className="row-edit">
-      <div className="row-edit-head"><strong>编辑工程</strong><div className="identity-lock"><ShieldCheck size={14}/><span>{local?`直连目录 ${p.root}`:`工程池分支 ${p.branch}`}</span></div><small className="muted">{local?'直连目录由你自己管理，更换目录请移除后重新添加。':'显示名称与入口目录名解耦：显示名称可随意写中文备注，入口目录名仅支持 ASCII（保存时会自动对齐软链；若正有 IDE 或工具占用，请先关闭应用）。'}</small></div>
-      <ErrorText text={editError}/>
-      <div className="row-edit-fields">
-        <Field label="显示名称" hint={pooled?'仅用于界面展示，可填写中文或需求说明':undefined}><input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></Field>
-        {pooled&&<div className="field"><Field label="入口目录名（ASCII）" hint={`留空默认跟随分支（${branchDirName(p.branch)}），例如 trunk-verify`}><input value={draft.linkName??''} placeholder={`留空默认 ${branchDirName(p.branch)}`} onChange={e=>setDraft({...draft,linkName:e.target.value})}/></Field>{p.poolRoot&&<small className="muted">对应稳定入口：{normalizeRoot(p.poolRoot)}/work/{draftPreviewLink}</small>}{draftLinkInvalid&&<small className="row-note warn" role="status"><AlertTriangle size={12}/><span>{LINK_NAME_ERROR}</span></small>}{draftCopyMissingLink&&<small className="row-note warn" role="status"><AlertTriangle size={12}/><span>独立槽位副本须填写英文入口目录名</span></small>}</div>}
-        <Field label="自定义标签" hint="用英文逗号分隔"><input value={draft.tags.join(', ')} onChange={e=>setDraft({...draft,tags:e.target.value.split(',').map(x=>x.trim()).filter(Boolean)})}/></Field>
-        <div className="field"><span>显示的按钮</span><div className="checkbox-grid">{profiles.filter(a=>!isProvider(a)&&(!isInternal(a)||draft.buttons.includes(a.id))).map(a=><label key={a.id}><input type="checkbox" checked={draft.buttons.includes(a.id)} onChange={e=>setDraft({...draft,buttons:e.target.checked?[...draft.buttons,a.id]:draft.buttons.filter(x=>x!==a.id)})}/>{a.label}{isChain(a)?'（链）':isInternal(a)?'（内部）':''}</label>)}</div>{(p.setIds?.length??0)>0&&<small className="muted">此工程属于项目集，卡片实际显示的按钮由项目集挂接决定；这里的勾选只是它未归入任何项目集时的默认按钮。</small>}</div>
-        <Field label="卡片备注" hint="可记录当前需求、协议版本或注意事项，始终跟随卡片，切分支不丢失"><textarea rows={2} value={draft.note??''} placeholder="例如：当前在调试 S2 赛季协议，注意先跑 Proto 同步" onChange={e=>setDraft({...draft,note:e.target.value})}/></Field>
-        {metaEntries.filter(([k])=>!removedMetaKeys.includes(k)).length>0&&<div className="field"><span>工具状态徽章</span><div className="repo-badges">{metaEntries.filter(([k])=>!removedMetaKeys.includes(k)).map(([k,m])=><span key={k} className={`meta-pill tone-${m.tone||'info'}`}><b>{m.label||k}</b><span>{m.value}</span><button type="button" aria-label={`清除状态 ${m.label||k}`} onClick={()=>setRemovedMetaKeys(prev=>[...prev,k])}><X size={11}/></button></span>)}</div><small className="muted">由工具按 key 自动写入，点击 × 可在保存时移除。</small></div>}
-      </div>
-      <div className="row-edit-foot">
-        <div className="flex flex-wrap items-center gap-4">
-          <label className="check-row"><input type="checkbox" checked={draft.pinned} onChange={e=>setDraft({...draft,pinned:e.target.checked})}/>置顶此工程</label>
-          <label className="check-row" title="开启后这张卡片进入可认领席位池，支持在界面和 launcher-ctl seat 中占位/改占位/释占位"><input type="checkbox" checked={Boolean(draft.claimable)} onChange={e=>setDraft({...draft,claimable:e.target.checked})}/>可认领席位</label>
-          {pooled&&<label className="check-row" title="开启后将在工程池挂持久保护锁：不自动收工、不被抢槽、定时任务默认跳过；随时可取消切回弹性共享"><input type="checkbox" checked={Boolean(draft.pinnedSlot)} onChange={e=>setDraft({...draft,pinnedSlot:e.target.checked})}/>固定独占槽位（不自动收工 · 跳过定时任务）</label>}
-        </div>
-        <div className="edit-actions"><Button variant="default" disabled={saving||draftLinkInvalid||draftCopyMissingLink} onClick={async()=>{setSaving(true);setEditError('');try{const metaPatch=removedMetaKeys.length?Object.fromEntries(removedMetaKeys.map(k=>[k,null])):undefined;const result=await onSave({name:draft.name,tags:draft.tags,buttons:draft.buttons,pinned:draft.pinned,claimable:Boolean(draft.claimable),note:draft.note??'',...(pooled?{pinnedSlot:Boolean(draft.pinnedSlot),linkName:trimmedDraftLink}:{}),...(metaPatch?{meta:metaPatch}:{})});if(result!==undefined)setEditing(false);}catch(e){setEditError(String(e));}finally{setSaving(false);}}}><Check size={15}/>保存</Button><Button onClick={()=>{setEditError('');setEditing(false);}}>取消</Button></div></div>
-    </div>
-  </article>;
 
   return <article className={`project-row${pinnedSlot?' pinned-slot':''}${p.pinned?' pinned':''}${busy?' busy':''}`} aria-label={title}>
     <div className="row-main">
@@ -715,7 +709,7 @@ export function ProjectRow({project:p,profiles,settings,task,latestTask,deps,cap
         <Button size="sm" disabled={!usable||busy||!capabilities.openDirectory} title={!capabilities.openDirectory?'当前无头/远程节点不支持打开本地文件管理器':unmounted?'打开工作副本目录（自动分配槽位）':'打开工作副本目录'} onClick={()=>void runAction('directory')}><FolderOpen size={14}/>目录</Button></div>
       <div className="cell cell-ops">
         <div className="text-actions"><button className="text-action" disabled={busy} title="刷新目录、分支、VCS 地址与槽位占用状态" onClick={()=>void runAction('inspect')}>刷新</button>{ready&&!local&&<button className="text-action" disabled={busy||!canUpdate} title={locked&&!pinnedSlot?'受保护或被占用时池不更新，收工后再试':'从 SVN 更新这个分支的工作副本'} onClick={()=>void runAction('update')}>更新</button>}{!activeClaim&&p.claimable&&<button className="text-action" disabled={busy} title="为此席位登记占位描述" onClick={()=>openClaimForm('claim')}>占位</button>}{activeClaim&&<button className="text-action" disabled={busy} title="更新当前占位描述" onClick={()=>openClaimForm('update')}>改占位</button>}{activeClaim&&<button className="text-action" disabled={busy} title="清除当前占位描述（保留槽位与持久锁）" onClick={()=>{setClaimError('');setClaimForce(false);setClaimPanel('unclaim');}}>释占位</button>}<button className="text-action" disabled={busy} onClick={()=>setDetails(!details)}>详情</button><button className="text-action" disabled={busy} title="列出这张卡当前关联的进程与目录外部占锁进程，勾选后可强杀" onClick={()=>{setConflictMode(false);setProcesses(true);}}>关联进程</button>{!local&&canRelease&&<button className="text-action" disabled={busy} title="立即解除 Launcher 的保护和租约；不收工时，空闲超过宽限期也会自动收工" onClick={()=>setConfirmRelease(true)}>收工释放</button>}{onRetryBorrow&&p.copyPending&&<button className="text-action" disabled={busy} onClick={onRetryBorrow}>重试分配</button>}{onDelete&&canRemove&&<button className="text-action danger" disabled={busy} aria-label={`移除 ${title}`} title={local?'只从列表移除，不删除目录':pinnedSlot?'移除卡片并解除独占保护、清理专属入口软链（槽位工作副本留池复用）':'只从列表移除卡片，不删除槽位或目录'} onClick={()=>setConfirmDelete(true)}>移除</button>}</div>
-        <Button variant="ghost" size="icon" className="h-8 w-8" title="编辑" aria-label={`编辑 ${title}`} onClick={edit}><Pencil size={14}/></Button></div>
+        <Button variant="ghost" size="icon" className="h-8 w-8" title="编辑卡片" aria-label={`编辑 ${title}`} onClick={()=>onEdit?.()}><Pencil size={14}/></Button></div>
     </div>
     {(actionError||confirmDelete||details||confirmRelease||confirmOnce||claimPanel)&&<div className="row-extra">
       <ErrorText text={actionError}/>
@@ -1077,19 +1071,6 @@ export function AddLocalProject({initial,onClose,onAdd,onBorrowed,pools,projects
   </form></div>;
 }
 
-function LocalProjectCard({project:p,onPatch,onRemove}:{project:Project;onPatch:(p:Project,body:unknown)=>Promise<unknown>;onRemove:(p:Project)=>Promise<unknown>}) {
-  const [name,setName]=useState(p.name),[confirm,setConfirm]=useState(false),[busy,setBusy]=useState(false);
-  const dirty=name.trim()!==p.name;
-  return <div className="settings-card" aria-label={`本地工程 ${projectLabel(p)}`}><h2>{projectLabel(p)}</h2>
-    <p><code>{p.root}</code>{p.branch?` · 分支 ${p.branch}`:''}</p>
-    {p.issue&&<div className="row-note warn" role="status"><AlertTriangle size={12}/><span>{p.issue}</span></div>}
-    <Field label="显示名称" hint="目录是工程身份，不能修改；换目录请移除后重新添加。"><input value={name} onChange={e=>setName(e.target.value)}/></Field>
-    <div className="edit-actions"><Button size="sm" variant="default" disabled={!dirty||!name.trim()||busy} onClick={async()=>{setBusy(true);await onPatch(p,{name:name.trim()});setBusy(false);}}><Check size={13}/>保存修改</Button>
-      <Button size="sm" variant="ghost" disabled={busy} aria-label={`移除 ${projectLabel(p)}`} onClick={()=>setConfirm(true)}><Trash2 size={13}/>移除</Button></div>
-    {confirm&&<div className="inline-menu release-confirm"><strong>移除这个本地工程？</strong><small>只从 Launcher 列表移除，不会删除目录或 SVN 内容；以后可以重新添加。</small><div><Button size="sm" disabled={busy} onClick={async()=>{setBusy(true);const result=await onRemove(p);setBusy(false);if(result!==undefined)setConfirm(false);}}><Trash2 size={13}/>确认移除</Button><Button size="sm" variant="ghost" onClick={()=>setConfirm(false)}>取消</Button></div></div>}
-  </div>;
-}
-
 function UpdateSection({view,onUpdate,onChannel}:{view:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void}) {
   const next=view.available,busy=updateBusy(view),p=view.progress;
   const percent=p&&p.total>0?Math.min(100,Math.floor(p.received*100/p.total)):0;
@@ -1187,18 +1168,19 @@ function settingsFingerprint(s: Settings): string {
   return stableJson(s);
 }
 
-function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onError,onNotice,locals,projects,onAddLocal,onPatchLocal,onRemoveLocal,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onError:(e:string)=>void;onNotice:(t:string)=>void;
-locals:Project[];projects:Project[];onAddLocal:()=>void;onPatchLocal:(p:Project,body:unknown)=>Promise<unknown>;onRemoveLocal:(p:Project)=>Promise<unknown>;schedulesView:SchedulesView|null;concurrencyView:ConcurrencyView|null;onRunSchedule:(id:string)=>Promise<unknown>;onViewTask:(id:string)=>void;update:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void;activeNode:KernelNode|null;kernelHealth:KernelHealth|null;capabilities:NodeCapabilities}) {
+function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onError,onNotice,projects,initialProjectId,onInitialProjectConsumed,onSaveProject,onRemoveProject,onAddProject,onCopy,fromHome,onBackToHome,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onError:(e:string)=>void;onNotice:(t:string)=>void;
+projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>void;onSaveProject:(p:Project,body:Record<string,unknown>)=>Promise<unknown>;onRemoveProject:(p:Project)=>Promise<unknown>;onAddProject:()=>void;onCopy:(text:string)=>void;fromHome?:boolean;onBackToHome?:()=>void;schedulesView:SchedulesView|null;concurrencyView:ConcurrencyView|null;onRunSchedule:(id:string)=>Promise<unknown>;onViewTask:(id:string)=>void;update:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void;activeNode:KernelNode|null;kernelHealth:KernelHealth|null;capabilities:NodeCapabilities}) {
   const [draft,setDraft]=useState(()=>structuredClone(value)),[section,setSection]=useState(initialSection),[saved,setSaved]=useState(false),[saving,setSaving]=useState(false);
   const [grace,setGrace]=useState(()=>String(value.occupancy?.graceMinutes??GRACE_LIMITS.default));
+  const [targetSetId,setTargetSetId]=useState<string|null>(null);
   const [paramHistory,setParamHistory]=useState<ParamHistory>({values:{},lastRun:{}});
   useEffect(()=>{let alive=true;void fetchParamHistory().then(h=>{if(alive)setParamHistory(h);});return()=>{alive=false;};},[]);
   const httpMode=isHttpNode(activeNode);
   const navGroups=([
     {title:'工程管理',items:[
+      {id:'projects',label:'工程卡片',icon:FolderOpen},
       {id:'pools',label:'工程池',icon:Layers},
       {id:'sets',label:'项目集',icon:FolderKanban},
-      {id:'locals',label:'本地工程',icon:FolderOpen},
     ]},
     {title:'工具与编排',items:[
       {id:'apps',label:'工具',icon:Wrench},
@@ -1220,9 +1202,9 @@ locals:Project[];projects:Project[];onAddLocal:()=>void;onPatchLocal:(p:Project,
     ]},
   ]);
   const allItems=navGroups.flatMap(g=>g.items);
-  // 本地工程直接增删改卡片、立即生效；软件更新与变量速查也不涉及设置：不显示“保存设置”。
-  const savable=section!=='update'&&section!=='locals'&&section!=='vars';
-  const workbenchSection=section==='apps'||section==='sets'||section==='schedules';
+  // 工程卡片独立按单卡保存；软件更新与变量速查也不涉及设置：不显示“保存设置”。
+  const savable=section!=='update'&&section!=='projects'&&section!=='vars';
+  const workbenchSection=section==='projects'||section==='apps'||section==='sets'||section==='schedules';
   const draftWithGrace=useMemo(()=>({...draft,occupancy:{...draft.occupancy,graceMinutes:clampGrace(grace)}}),[draft,grace]);
   const isDirty=useMemo(()=>settingsFingerprint(draftWithGrace)!==settingsFingerprint(value),[draftWithGrace,value]);
 
@@ -1266,7 +1248,7 @@ locals:Project[];projects:Project[];onAddLocal:()=>void;onPatchLocal:(p:Project,
     return ok;
   },[onRemoveApp]);
 
-  const intro=section==='pools'?'登记工程池目录并管理池内槽位。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='locals'?'你自己管理的工作副本目录。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
+  const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
 
   return <div className="settings-layout">
     <nav className="settings-nav" aria-label="设置分类">
@@ -1284,6 +1266,9 @@ locals:Project[];projects:Project[];onAddLocal:()=>void;onPatchLocal:(p:Project,
           <h1>{allItems.find(s=>s.id===section)?.label}</h1>
           <p className="muted">{intro}</p>
         </div>
+        {section==='projects'&&fromHome&&onBackToHome&&<div className="settings-header-actions">
+          <Button size="sm" variant="outline" onClick={onBackToHome}><ArrowLeft size={14}/>返回工程</Button>
+        </div>}
         {savable&&<div className="settings-header-actions">
           {isDirty&&<>
             <span className="dirty-pill" role="status"><i/>有未保存更改</span>
@@ -1296,14 +1281,11 @@ locals:Project[];projects:Project[];onAddLocal:()=>void;onPatchLocal:(p:Project,
         </div>}
       </div>
       <div className={`settings-body ${workbenchSection?'workbench':'scrollable'}`}>
+        {section==='projects'&&<ProjectsSettings projects={projects} settings={value} initialProjectId={initialProjectId} onInitialProjectConsumed={onInitialProjectConsumed} onSaveProject={onSaveProject} onRemoveProject={onRemoveProject} onAddProject={onAddProject} onOpenSet={setId=>{setTargetSetId(setId);setSection('sets');}} onCopy={onCopy}/>}
         {section==='apps'&&<ToolsSettings draft={draft} setDraft={setDraft} paramHistory={paramHistory} onRemoveApp={handleRemoveApp} onError={onError} onNotice={onNotice}/>}
-        {section==='sets'&&<SetsSettings draft={draft} setDraft={setDraft}/>}
+        {section==='sets'&&<SetsSettings draft={draft} setDraft={setDraft} initialSetId={targetSetId} onInitialSetConsumed={()=>setTargetSetId(null)}/>}
         {section==='schedules'&&<SchedulesSettings draft={draft} saved={value} setDraft={setDraft} view={schedulesView} onRun={onRunSchedule} onViewTask={onViewTask}/>}
         {!workbenchSection&&<div className="settings-body-inner">
-          {section==='locals'&&<><p className="muted">本地工程是你自己管理的 SVN 工作副本目录：Launcher 只负责打开、生成和执行工具，不挂槽、不更新、不收工，也不参与工程池的维护。这里的修改立即生效，不需要保存设置；移除只删卡片，不动目录。</p>
-            {!locals.length&&<p className="muted">还没有本地工程。</p>}
-            {locals.map(p=><LocalProjectCard key={p.id} project={p} onPatch={onPatchLocal} onRemove={onRemoveLocal}/>)}
-            <Button size="sm" onClick={onAddLocal}><Plus size={13}/>添加工程卡</Button></>}
           {section==='occupancy'&&<><Field label="空闲宽限期（分钟）" hint={`${GRACE_LIMITS.min}–${GRACE_LIMITS.max} 分钟，默认 ${GRACE_LIMITS.default}。Launcher 打开的工程检测不到使用进程后，超过这个时长自动收工。`}><input type="number" inputMode="numeric" min={GRACE_LIMITS.min} max={GRACE_LIMITS.max} step={1} value={grace} onChange={e=>setGrace(e.target.value)} onBlur={()=>setGrace(String(clampGrace(grace)))}/></Field>
             <div className="settings-card"><h2>怎样算在使用</h2><p>按工具配置实时观测进程与窗口，不依赖固定的启动链路：Rider 等 JetBrains IDE 优先匹配可见主窗口标题里的工程路径，再用 IDE 最近打开工程列表兜底；其他 GUI 工具按可执行名和命令行里的工程路径边界匹配（支持排除参数，例如 <code>-batchmode</code>）；配了窗口标题模板的工具按模板匹配。Launcher 点击启动时另有 60 秒启动保护窗，观测命中后自动接管；桌面手动打开的应用也会自动亮灯并保护槽位，关闭后自动灭灯。</p></div>
             <div className="settings-card"><h2>自动收工做什么</h2><p>只解除 Launcher 自己建立的保护和租约，不关闭应用，也不动其他工具的租约。有 Launcher 保护的工程在既无任务也无观测占用时才开始累计空闲，超过宽限期自动收工；定时自动派发也会跳过当前被观测为活跃的工程。FiLauncher 未运行时不会收工；再次启动后先重新观测进程与窗口，遗留的 Launcher 保护会被接管并从头计时。</p></div>

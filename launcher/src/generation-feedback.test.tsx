@@ -26,7 +26,7 @@ const cmakeProfile:Profile = {
 const deps:DepsView = structuredClone(previewDeps);
 const withDep=(id:string,patch:Record<string,unknown>):DepsView=>({...deps,items:deps.items.map(d=>d.id===id?{...d,...patch}:d)});
 const failure:Task = {id:'failed-task',projectId:project.id,branch:project.branch,action:'open',state:'failed',message:'工作副本池工具入口未配置或不存在',startedAt:1,lines:[]};
-const props = () => ({project, profiles:[riderProfile, cmakeProfile], deps:deps as DepsView|null, onViewTask:vi.fn(), onRun:vi.fn().mockResolvedValue({taskId:'new-task'}), onCopy:vi.fn(), onSave:vi.fn()});
+const props = () => ({project, profiles:[riderProfile, cmakeProfile], deps:deps as DepsView|null, onViewTask:vi.fn(), onRun:vi.fn().mockResolvedValue({taskId:'new-task'}), onCopy:vi.fn()});
 
 describe('project card tool & refresh behavior', () => {
   it('does not render a hardcoded generate-project button when not configured in buttons', () => {

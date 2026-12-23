@@ -22,7 +22,7 @@ const project: Project = { id: 'full-pub', poolId: 'pool-b', poolRoot: 'E:/demo-
 const heat: Profile = { id: 'heat', label: '预热 Unity', command: '"C:/tools/heat.exe" {projectRoot}', track: '', console: false, cwd: '{projectRoot}', once: true };
 const tracked = (appIds: string[]): Project => ({ ...project, occupancy: { state: 'active', signals: [], sessions: 1, adopted: false, appIds } });
 const props = (project: Project, profiles: Profile[]) => ({ project, profiles, deps: previewDeps as DepsView | null,
-  onViewTask: vi.fn(), onRun: vi.fn().mockResolvedValue({ taskId: 'new-task' }), onCopy: vi.fn(), onSave: vi.fn() });
+  onViewTask: vi.fn(), onRun: vi.fn().mockResolvedValue({ taskId: 'new-task' }), onCopy: vi.fn() });
 
 describe('one-shot tool (once) guard', () => {
   it('keeps the button enabled but asks for confirmation before re-running a tracked tool', async () => {

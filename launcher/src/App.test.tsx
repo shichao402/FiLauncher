@@ -59,20 +59,35 @@ describe('Launcher card interface', () => {
     expect(within(local).queryByRole('button', { name: '复制物理路径（槽位目录）' })).toBeNull();
   });
 
-  it('edits a card in place, protects its branch identity and supports cancel', async () => {
+  it('jumps from home card edit button to project cards settings workbench and returns cleanly', async () => {
     await loaded();
+    const search = screen.getByRole('textbox', { name: '搜索工程' });
+    fireEvent.change(search, { target: { value: 'main' } });
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+
     fireEvent.click(screen.getByRole('button', { name: '编辑 main' }));
-    expect(screen.getAllByRole('article')).toHaveLength(6);
+    expect(screen.queryAllByRole('article')).toHaveLength(0);
+    expect(screen.getByRole('heading', { name: '工程卡片' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '保存设置' })).toBeNull();
+    expect(screen.getByRole('button', { name: '返回工程' })).toBeTruthy();
+    expect(screen.getByText(/工程池分支 main/)).toBeTruthy();
+
     const name = screen.getByLabelText(/^显示名称/) as HTMLInputElement;
     expect(name.value).toBe('main');
     fireEvent.change(name, { target: { value: 'Main Review' } });
-    expect(screen.getByText('工程池分支 main')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(screen.getByText('有未保存更改')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('界面预览'));
-    expect(screen.getByLabelText(/^显示名称/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    expect(screen.queryByLabelText(/^显示名称/)).toBeNull();
-    expect(screen.getByRole('heading', { name: 'main' })).toBeTruthy();
+    expect((screen.getByLabelText(/^显示名称/) as HTMLInputElement).value).toBe('Main Review');
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃更改' }));
+    expect((screen.getByLabelText(/^显示名称/) as HTMLInputElement).value).toBe('main');
+
+    fireEvent.click(screen.getByRole('button', { name: '返回工程' }));
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+    expect((screen.getByRole('textbox', { name: '搜索工程' }) as HTMLInputElement).value).toBe('main');
+    fireEvent.change(screen.getByRole('textbox', { name: '搜索工程' }), { target: { value: '' } });
+    expect(screen.getAllByRole('article')).toHaveLength(6);
   });
 
   it('switches to a complete settings page and returns to cards', async () => {
@@ -408,22 +423,31 @@ it('edits an app as one command with occupancy and console options', async () =>
     }
   });
 
-  it('manages local projects in their own settings section without the save button', async () => {
+  it('manages both pooled and direct project cards in settings without global save button', async () => {
     await loaded();
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
-    fireEvent.click(screen.getByRole('button', { name: '本地工程' }));
-    expect(screen.getByRole('heading', { name: '本地工程' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '工程卡片' }));
+    expect(screen.getByRole('heading', { name: '工程卡片' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '保存设置' })).toBeNull();
-    const card = screen.getByLabelText('本地工程 MyProject');
-    expect(card.textContent).toContain('D:/workspace/MyProject');
-    const save = within(card).getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
+    expect(screen.queryByRole('button', { name: '返回工程' })).toBeNull();
+
+    const listPane = screen.getByRole('complementary', { name: '工程卡片列表' });
+    expect(within(listPane).getByRole('button', { name: /main/ })).toBeTruthy();
+    expect(within(listPane).getByRole('button', { name: /MyProject/ })).toBeTruthy();
+
+    fireEvent.click(within(listPane).getByRole('button', { name: '直连 1' }));
+    expect(within(listPane).queryByRole('button', { name: /main/ })).toBeNull();
+    fireEvent.click(within(listPane).getByRole('button', { name: /MyProject/ }));
+
+    expect(screen.getByText(/直连目录 D:\/workspace\/MyProject/)).toBeTruthy();
+    const save = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);
-    expect(within(card).queryByLabelText(/^类型/)).toBeNull();
-    fireEvent.change(within(card).getByLabelText(/^显示名称/), { target: { value: '主干工作副本' } });
+    fireEvent.change(screen.getByLabelText(/^显示名称/), { target: { value: '主干工作副本' } });
     expect(save.disabled).toBe(false);
     fireEvent.click(save);
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('界面预览'));
-    fireEvent.click(screen.getByRole('button', { name: '添加工程卡' }));
+
+    fireEvent.click(within(listPane).getByRole('button', { name: '添加工程卡' }));
     expect(screen.getByRole('dialog', { name: '添加工程卡' })).toBeTruthy();
   });
 
@@ -500,7 +524,6 @@ fireEvent.blur(input);
         onViewTask={vi.fn()}
         onRun={onRun}
         onCopy={vi.fn()}
-        onSave={vi.fn()}
       />,
     );
 
@@ -566,7 +589,6 @@ fireEvent.blur(input);
         onViewTask={vi.fn()}
         onRun={onRun}
         onCopy={vi.fn()}
-        onSave={vi.fn()}
       />,
     );
 
@@ -594,8 +616,8 @@ fireEvent.blur(input);
     await waitFor(() => expect(onRun).toHaveBeenCalledWith('open', { appId: 'svn-tool' }));
   });
 
-  it('renders root VCS badge, subRepos badges, tool meta badges and edits card note / removes meta', async () => {
-    const onSave = vi.fn().mockResolvedValue({});
+  it('renders root VCS badge, subRepos badges, tool meta badges, note and triggers onEdit', () => {
+    const onEdit = vi.fn();
     const project = {
       id: 'card-uuid-1',
       origin: 'direct' as const,
@@ -631,7 +653,7 @@ fireEvent.blur(input);
         onViewTask={vi.fn()}
         onRun={vi.fn()}
         onCopy={vi.fn()}
-        onSave={onSave}
+        onEdit={onEdit}
       />,
     );
 
@@ -645,16 +667,7 @@ fireEvent.blur(input);
     expect(within(card).getByText('当前在调试 S2 协议')).toBeTruthy();
 
     fireEvent.click(within(card).getByRole('button', { name: '编辑 App_Daily' }));
-    const noteInput = screen.getByLabelText(/卡片备注/) as HTMLTextAreaElement;
-    expect(noteInput.value).toBe('当前在调试 S2 协议');
-    fireEvent.change(noteInput, { target: { value: '已切到新赛季分支' } });
-    fireEvent.click(screen.getByRole('button', { name: '清除状态 协议校验' }));
-    fireEvent.click(screen.getByRole('button', { name: '保存' }));
-
-    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
-      note: '已切到新赛季分支',
-      meta: { proto: null },
-    })));
+    expect(onEdit).toHaveBeenCalledOnce();
   });
 
   it('shows active agent hold with reclaim button and exposeToAgent settings toggle', async () => {
@@ -690,7 +703,6 @@ fireEvent.blur(input);
         onViewTask={vi.fn()}
         onRun={vi.fn().mockResolvedValue({})}
         onCopy={vi.fn()}
-        onSave={vi.fn()}
       />,
     );
     const card = screen.getByRole('article', { name: 'Trunk验收' });
@@ -767,7 +779,7 @@ fireEvent.blur(input);
       return origApi<T>(method, route, body);
     });
     try {
-      const onSave = vi.fn().mockResolvedValue(true);
+      const onEdit = vi.fn();
       const onClaimChanged = vi.fn().mockResolvedValue(undefined);
       const freeSeat: Project = {
         id: 'seat-free',
@@ -805,8 +817,8 @@ fireEvent.blur(input);
 
       render(
         <div>
-          <ProjectRow project={freeSeat} profiles={[]} onViewTask={vi.fn()} onRun={vi.fn()} onCopy={vi.fn()} onSave={onSave} onClaimChanged={onClaimChanged} />
-          <ProjectRow project={busySeat} profiles={[]} onViewTask={vi.fn()} onRun={vi.fn()} onCopy={vi.fn()} onSave={onSave} onClaimChanged={onClaimChanged} />
+          <ProjectRow project={freeSeat} profiles={[]} onViewTask={vi.fn()} onRun={vi.fn()} onCopy={vi.fn()} onClaimChanged={onClaimChanged} />
+          <ProjectRow project={busySeat} profiles={[]} onViewTask={vi.fn()} onRun={vi.fn()} onCopy={vi.fn()} onEdit={onEdit} onClaimChanged={onClaimChanged} />
         </div>,
       );
 
@@ -830,13 +842,9 @@ fireEvent.blur(input);
       expect(within(busyCard).getByText('等待后端接口')).toBeTruthy();
       expect(within(busyCard).getByRole('link', { name: 'https://example.com/item/1' })).toBeTruthy();
 
-      // 编辑态可切换可认领席位
+      // 点击编辑触发外部跳转回调
       fireEvent.click(within(busyCard).getByRole('button', { name: '编辑 seat-busy' }));
-      const toggle = within(busyCard).getByRole('checkbox', { name: '可认领席位' }) as HTMLInputElement;
-      expect(toggle.checked).toBe(true);
-      fireEvent.click(toggle);
-      fireEvent.click(within(busyCard).getByRole('button', { name: '保存' }));
-      await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ claimable: false })));
+      expect(onEdit).toHaveBeenCalledOnce();
 
       // 改占位
       fireEvent.click(within(busyCard).getByRole('button', { name: '改占位' }));
