@@ -1,5 +1,10 @@
 # FiLauncher Changelog
 
+## 0.2.1
+
+- 新增「设置 → 工程管理 → 工程卡片」主从双栏工作台（替代旧版「本地工程」与首页行内编辑）：集中管理池化与直连工程卡片，支持搜索与来源/策略筛选、单卡独立保存与 `Ctrl+S`、脏草稿轮询保护、切卡未保存拦截及所属项目集直达跳转。
+- 首页工程卡片点击编辑按钮直达工程卡片工作台并定位目标卡片，顶部提供「返回工程」一键回到首页并保留原搜索与筛选条件。
+
 ## 0.2.0
 
 - 新增通用可认领席位与占位描述（`claimable` / `claim`）：支持 `POST/PATCH/DELETE /api/projects/{id}/claim` 与 `unclaim`（含防重占与 VCS 脏检查，自动忽略 SVN `ignore` / `ignore-on-commit` changelist）、`resolve` 席位筛选、`launcher-ctl seat` 子命令及卡片内联占位 UI。
