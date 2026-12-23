@@ -1,0 +1,2 @@
+# FiLauncher 工具运行时依赖；由 scripts/prepare-python.py 准备，运行时不安装。
+packaging==25.0

@@ -1,0 +1,72 @@
+{
+  "kind": "tool",
+  "label": "Git 工具",
+  "category": "general",
+  "projectTarget": "required",
+  "deps": [
+    "git"
+  ],
+  "description": "零项目假设的通用 Git 原子工具：支持 sync（首次 clone 或 fetch + 切分支 + ff 同步）、pull、fetch、checkout、status 与 clean；分支参数自动拉取仓库分支候选。",
+  "exposeToAgent": true,
+  "agentDesc": "通用 Git 原子操作：sync、pull、fetch、checkout、status 与 clean。",
+  "command": "{python} {toolsetRoot}/toolset.py git-tool --project-root {projectRoot}",
+  "params": "--action {action} --branch {branch} --url {url}",
+  "cwd": "{projectRoot}",
+  "runMode": "captured",
+  "lockPolicy": "stop",
+  "paramDefs": [
+    {
+      "name": "action",
+      "label": "Git 操作",
+      "required": true,
+      "allowCustom": false,
+      "default": "pull",
+      "options": [
+        {
+          "value": "pull",
+          "label": "拉取更新",
+          "desc": "拉取当前分支最新提交"
+        },
+        {
+          "value": "sync",
+          "label": "克隆或同步对齐",
+          "desc": "目录不存在时自动 clone，存在则 fetch + 对齐分支"
+        },
+        {
+          "value": "fetch",
+          "label": "获取远程",
+          "desc": "git fetch --all --prune"
+        },
+        {
+          "value": "checkout",
+          "label": "切换分支",
+          "desc": "切换到指定本地或远程分支"
+        },
+        {
+          "value": "status",
+          "label": "查看状态",
+          "desc": "git status --short --branch"
+        },
+        {
+          "value": "clean",
+          "label": "清理未跟踪文件",
+          "desc": "git clean -fd"
+        }
+      ]
+    },
+    {
+      "name": "branch",
+      "label": "目标分支（留空沿用当前分支）",
+      "required": false,
+      "allowCustom": true,
+      "default": "{branch}",
+      "provider": "provider-git-branches"
+    },
+    {
+      "name": "url",
+      "label": "远程地址（首次 clone/sync 时使用）",
+      "required": false,
+      "allowCustom": true
+    }
+  ]
+}

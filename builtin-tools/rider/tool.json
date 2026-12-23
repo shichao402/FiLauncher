@@ -1,0 +1,14 @@
+{
+  "kind": "tool",
+  "label": "Rider",
+  "category": "general",
+  "projectTarget": "required",
+  "description": "用 Rider 打开任意工程目录（需 rider64.exe 在系统 PATH 中，或在本机设置里改为完整路径）",
+  "command": "rider64.exe {projectRoot}",
+  "params": "",
+  "cwd": "{projectRoot}",
+  "runMode": "detach",
+  "once": true,
+  "trackMode": "jetbrains-ide",
+  "track": "rider64.exe"
+}

@@ -1,0 +1,11 @@
+{
+  "identifier": "default",
+  "description": "Local Launcher UI and quick launch palette; native commands enforce operation boundaries",
+  "windows": [
+    "main",
+    "palette"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "provider",
+  "label": "Git 分支候选",
+  "category": "general",
+  "projectTarget": "required",
+  "deps": ["git"],
+  "description": "动态参数提供器：列出当前 Git 仓库的本地与远程分支列表；可通过 --sub-dir 指定相对子目录。",
+  "command": "{python} {toolsetRoot}/toolset.py provider-git-branches --project-root {projectRoot}",
+  "params": "--sub-dir {subDir}",
+  "cwd": "{projectRoot}",
+  "runMode": "captured"
+}

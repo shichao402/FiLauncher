@@ -1,0 +1,34 @@
+[Unit]
+Description=FiLauncher Headless Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=filauncher
+Group=filauncher
+EnvironmentFile=-/etc/filauncher/filauncherd.env
+ExecStart=/opt/filauncher/bin/filauncherd
+
+# Terminate the full subprocess tree (svn/git/python/node tasks) on stop/restart.
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+Restart=on-failure
+RestartSec=5
+
+# Baseline hardening. Add your pool roots and storage directories to ReadWritePaths=.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/filauncher
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=filauncherd
+
+[Install]
+WantedBy=multi-user.target

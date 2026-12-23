@@ -1,0 +1,33 @@
+{
+  "kind": "tool",
+  "label": "更新卡片信息",
+  "category": "general",
+  "internal": true,
+  "projectTarget": "required",
+  "deps": ["python"],
+  "description": "内部原子工具（供工具链编排调用，不直接暴露在卡片按钮）：通过 FiLauncher 回环 API 更新卡片名称、用户备注或按 key 写入结构化状态徽章。",
+  "command": "{python} {toolsetRoot}/toolset.py card-update --project-id {projectId}",
+  "params": "--name {name} --note {note} --meta-key {metaKey} --meta-label {metaLabel} --meta-value {metaValue} --meta-tone {metaTone}",
+  "cwd": "{toolsetRoot}",
+  "runMode": "captured",
+  "lockPolicy": "stop",
+  "paramDefs": [
+    { "name": "name", "label": "新名称", "required": false, "allowCustom": true },
+    { "name": "note", "label": "备注内容", "required": false, "allowCustom": true },
+    { "name": "metaKey", "label": "状态键", "required": false, "allowCustom": true },
+    { "name": "metaLabel", "label": "状态标签", "required": false, "allowCustom": true },
+    { "name": "metaValue", "label": "状态值", "required": false, "allowCustom": true },
+    {
+      "name": "metaTone",
+      "label": "状态语气",
+      "required": false,
+      "allowCustom": false,
+      "options": [
+        { "value": "info", "label": "信息" },
+        { "value": "ok", "label": "成功" },
+        { "value": "warn", "label": "警告" },
+        { "value": "error", "label": "错误" }
+      ]
+    }
+  ]
+}

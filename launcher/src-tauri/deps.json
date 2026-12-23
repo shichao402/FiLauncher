@@ -1,0 +1,47 @@
+{
+  "schema": "filauncher.deps/1",
+  "note": "运行依赖固定版本。客户端只从 url 所列的官方公网地址下载，落盘前校验 size 与 sha256。",
+  "packages": [
+    {
+      "id": "python", "label": "Python", "purpose": "运行 FiLauncher 通用工具与工程核验",
+      "min": "3.11", "version": "3.12.10", "setting": "python",
+      "names": ["python.exe", "python3"], "remove": ["python312._pth"],
+      "probe": ["-c", "import sys,json,hashlib,subprocess,threading,urllib.request,xml.etree.ElementTree; print('Python %d.%d.%d' % sys.version_info[:3])"], "size": 11133606,
+      "sha256": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+      "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+      "exe": "python.exe"
+    },
+    {
+      "id": "node", "label": "Node", "purpose": "运行工作副本池（准备、开工保护、收工）",
+      "min": "20", "version": "26.5.0", "setting": "node",
+      "names": ["node.exe", "node"], "probe": ["--version"], "size": 41113391,
+      "sha256": "d3b2277dbcccfdf24ef6302928f64f484cff1d77a6d3caa3a28f4d20ce9158f6",
+      "url": "https://nodejs.org/dist/v26.5.0/node-v26.5.0-win-x64.zip",
+      "exe": "node-v26.5.0-win-x64/node.exe"
+    },
+    {
+      "id": "svn", "label": "SVN 命令行", "purpose": "核对与更新 SVN 工作副本",
+      "min": "1.9", "version": "1.14.5",
+      "names": ["svn.exe", "svn"], "probe": ["--version", "--quiet"], "size": 4878305,
+      "sha256": "0720804a1ae1d0279307e84b54e2b9534f199c5de2b498a5343047829eb19441",
+      "url": "https://www.visualsvn.com/files/Apache-Subversion-1.14.5-3.zip",
+      "exe": "bin/svn.exe"
+    },
+    {
+      "id": "cmake", "label": "CMake", "purpose": "通用 CMake 工程生成与构建",
+      "min": "3.24", "version": "4.5.1",
+      "names": ["cmake.exe", "cmake"], "probe": ["--version"], "size": 56581138,
+      "sha256": "bfe6eadb245dc8213e0d3feea316b520cb2aae92f5667ffd76059ba6b05c430c",
+      "url": "https://cmake.org/files/v4.5/cmake-4.5.1-windows-x86_64.zip",
+      "exe": "cmake-4.5.1-windows-x86_64/bin/cmake.exe"
+    },
+    {
+      "id": "git", "label": "Git", "purpose": "Git 工程管理、通用 Git 工具与外部工具源同步",
+      "min": "2.30", "version": "2.56.1",
+      "names": ["git.exe", "git"], "probe": ["--version"], "size": 39849768,
+      "sha256": "4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd",
+      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-64-bit.zip",
+      "exe": "cmd/git.exe"
+    }
+  ]
+}

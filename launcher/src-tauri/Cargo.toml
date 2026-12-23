@@ -1,0 +1,66 @@
+[package]
+name = "filauncher"
+version = "0.2.0"
+description = "Generic project launcher and working-copy pool workbench"
+edition = "2021"
+rust-version = "1.77.2"
+default-run = "FiLauncher"
+
+[lib]
+name = "filauncher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "FiLauncher"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "filauncherd"
+path = "src/daemon_main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# 宿主从仓内 proto 副本自行生成 relkit updater 协议类型
+prost-build = "0.13"
+pbjson-build = "0.7"
+protoc-bin-vendored = "3"
+
+[dependencies]
+chrono = "0.4"
+pbjson = { version = "0.7", optional = true }
+pbjson-types = { version = "0.7", optional = true }
+prost = { version = "0.13", optional = true }
+tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+toml = "0.8"
+tauri-plugin-global-shortcut = { version = "2", optional = true }
+chacha20poly1305 = "0.10.1"
+getrandom = { version = "0.2", features = ["std"] }
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_RestartManager", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["desktop", "custom-protocol"]
+desktop = [
+    "dep:tauri",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-notification",
+    "dep:tauri-plugin-global-shortcut",
+    "dep:prost",
+    "dep:pbjson",
+    "dep:pbjson-types",
+]
+headless = []
+custom-protocol = ["tauri?/custom-protocol"]

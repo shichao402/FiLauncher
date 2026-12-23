@@ -1,0 +1,44 @@
+{
+  "kind": "tool",
+  "label": "CMake 构建",
+  "category": "general",
+  "projectTarget": "required",
+  "deps": ["cmake"],
+  "description": "零项目假设的通用 CMake 构建原子工具：在指定构建目录执行 cmake --build，支持逗号/空格分隔多目标顺序编译；乐观执行，遇文件锁精确反查句柄。",
+  "exposeToAgent": true,
+  "agentDesc": "在指定构建目录执行 cmake --build，支持逗号/空格分隔多目标顺序编译。",
+  "command": "{python} {toolsetRoot}/toolset.py cmake-build --project-root {projectRoot}",
+  "params": "--build-dir {buildDir} --config {config} --target {target}",
+  "cwd": "{projectRoot}",
+  "runMode": "captured",
+  "mutex": ["build-editor"],
+  "concurrency": ["build"],
+  "lockPolicy": "stop",
+  "paramDefs": [
+    {
+      "name": "buildDir",
+      "label": "构建目录",
+      "required": true,
+      "allowCustom": true,
+      "default": ""
+    },
+    {
+      "name": "config",
+      "label": "构建配置",
+      "required": true,
+      "allowCustom": true,
+      "default": "Debug",
+      "options": [
+        { "value": "Debug", "label": "Debug", "desc": "调试构建（默认）" },
+        { "value": "Release", "label": "Release", "desc": "发布构建" },
+        { "value": "RelWithDebInfo", "label": "RelWithDebInfo", "desc": "带调试信息的发布构建" }
+      ]
+    },
+    {
+      "name": "target",
+      "label": "构建目标（逗号或空格分隔，留空构建默认目标）",
+      "required": false,
+      "allowCustom": true
+    }
+  ]
+}

@@ -1,0 +1,167 @@
+name: release
+
+# 两条发布路径，共用同一套 relkit 产出：
+#   push tag v<semver>     → stable 渠道，并附 GitHub Release
+#   workflow_dispatch      → dev 渠道，只发到 relkit
+# 平台构建 job 只做到 ArtifactSet 为止，不持 token；publish job 执行 stage + release。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FILAUNCHER_RELEASE_TAG: ${{ github.ref_name }}
+  RELKIT_CHANNEL: ${{ github.event_name == 'push' && 'stable' || 'dev' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check version parity
+        run: node scripts/version.mjs check
+      - name: Relkit producer and version tests
+        run: node --test scripts/relkit_producer.test.mjs
+      - name: Pool engine checks
+        run: npm --prefix pool-engine ci && npm --prefix pool-engine run check
+      - name: Launcher frontend tests
+        run: npm --prefix launcher ci && npm --prefix launcher test
+      - name: Python unit tests
+        run: python -m unittest discover -s tests -q
+
+  # 唯一领号处：releaseCode 由服务器分配（relkit ADR 0025），一次发布只领一次。
+  # x.y.z 取自 VERSION.json；stable 时 tag 必须等于 v<VERSION.json>，否则在领号前失败。
+  plan:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      code: ${{ steps.release.outputs.code }}
+      channel: ${{ steps.release.outputs.channel }}
+    env:
+      RELKIT_CLI: ${{ github.workspace }}/.relkit/tools/relkit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check stable tag against VERSION.json
+        if: env.RELKIT_CHANNEL == 'stable'
+        run: node -e 'import("./scripts/version.mjs").then((m) => m.assertTagMatches(process.env.FILAUNCHER_RELEASE_TAG, m.readVersion()))'
+      - name: Fetch relkit CLI
+        run: |
+          python scripts/relkit_tool.py --component cli --platform linux-amd64 --out-name relkit
+          chmod +x "$RELKIT_CLI"
+      - id: release
+        name: Claim release code
+        run: |
+          code="$("$RELKIT_CLI" release-code claim)"
+          node scripts/relkit-version.mjs --channel "$RELKIT_CHANNEL" --code "$code"
+        env:
+          RELKIT_CUSTODY_MANIFEST: relkit.custody.json
+          RELKIT_UPLOAD_TOKEN: ${{ secrets.RELKIT_UPLOAD_TOKEN }}
+
+  desktop:
+    needs: plan
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHON: python
+      RELKIT_CLI: ${{ github.workspace }}/.relkit/tools/relkit.exe
+      RELKIT_OUT: .relkit/out/windows-amd64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            pool-engine/package-lock.json
+            launcher/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri -> target
+      - run: npm --prefix pool-engine ci
+      - run: npm --prefix launcher ci
+      - name: Fetch relkit CLI
+        run: python scripts/relkit_tool.py --component cli --platform windows-amd64 --out-name relkit.exe
+      - name: Build Runtime Bootstrap
+        run: '"$RELKIT_CLI" bootstrap build --project relkit.project.json --out .relkit/runtime-bootstrap.json'
+      - name: Fetch relkit updater + check proto drift
+        run: node scripts/stage-relkit.mjs x86_64-pc-windows-msvc
+      - name: Produce ArtifactSet
+        run: |
+          rm -rf "$RELKIT_OUT"
+          "$RELKIT_CLI" artifacts produce \
+            --version "${{ needs.plan.outputs.version }}" \
+            --channel "${{ needs.plan.outputs.channel }}" \
+            --target windows-amd64 \
+            --out-dir "$RELKIT_OUT" \
+            --out "$RELKIT_OUT/artifact-set.json"
+      - name: Desktop unit tests
+        run: cargo test --manifest-path launcher/src-tauri/Cargo.toml --no-fail-fast
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relkit-out-windows-amd64
+          path: ${{ env.RELKIT_OUT }}
+          if-no-files-found: error
+          retention-days: 1
+      - name: Attach installer to GitHub Release
+        if: env.RELKIT_CHANNEL == 'stable'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.RELKIT_OUT }}/*-setup.exe
+
+  # 唯一持 token 的 publish job：stage → release 必须在同一工作区完成。
+  publish:
+    needs: [plan, desktop]
+    runs-on: ubuntu-latest
+    env:
+      PYTHON: python
+      RELKIT_CLI: ${{ github.workspace }}/.relkit/tools/relkit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch relkit CLI
+        run: |
+          python scripts/relkit_tool.py --component cli --platform linux-amd64 --out-name relkit
+          chmod +x "$RELKIT_CLI"
+      - uses: actions/download-artifact@v4
+        with:
+          name: relkit-out-windows-amd64
+          path: .relkit/in/relkit-out-windows-amd64
+      - name: Stage
+        run: '"$RELKIT_CLI" stage --artifact-set .relkit/in/relkit-out-windows-amd64/artifact-set.json'
+      - name: Release plan
+        run: '"$RELKIT_CLI" release --version "${{ needs.plan.outputs.version }}"'
+      - name: Release
+        run: '"$RELKIT_CLI" release --version "${{ needs.plan.outputs.version }}" --execute'
+        env:
+          RELKIT_RELEASE_VIA_CI: "1"
+          RELKIT_CUSTODY_MANIFEST: relkit.custody.json
+          RELKIT_UPLOAD_TOKEN: ${{ secrets.RELKIT_UPLOAD_TOKEN }}

@@ -1,0 +1,12 @@
+{
+  "kind": "provider",
+  "label": "SVN 分支候选",
+  "category": "general",
+  "projectTarget": "optional",
+  "deps": ["svn"],
+  "description": "动态参数提供器：从当前工程/工程池配置与 SVN 远端列出可用 SVN 分支列表。",
+  "command": "{python} {toolsetRoot}/toolset.py provider-svn-branches --project-root {projectRoot} --pool-root {pool.RootPath} --branch {branch}",
+  "params": "",
+  "cwd": "",
+  "runMode": "captured"
+}

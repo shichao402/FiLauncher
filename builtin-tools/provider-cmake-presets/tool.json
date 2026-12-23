@@ -1,0 +1,11 @@
+{
+  "kind": "provider",
+  "label": "CMake Preset 候选",
+  "category": "general",
+  "projectTarget": "required",
+  "description": "动态参数提供器：递归解析工程 CMakePresets.json / CMakeUserPresets.json（支持 v4 include）输出预设清单；可通过 --search-dir 指定相对子目录。",
+  "command": "{python} {toolsetRoot}/toolset.py provider-cmake-presets --project-root {projectRoot}",
+  "params": "--search-dir {searchDir}",
+  "cwd": "{projectRoot}",
+  "runMode": "captured"
+}

@@ -1,0 +1,41 @@
+{
+  "kind": "tool",
+  "label": "SVN 工具",
+  "category": "general",
+  "projectTarget": "required",
+  "deps": ["svn"],
+  "description": "零项目假设的通用 SVN 原子工具：支持 unlock（轻量解锁）、cleanup（清理瘦身）、update、switch、checkout、status、revert（按路径或 --rules-file + --rule）与 add；乐观执行，遇锁上抛标准异常与句柄反查线索。",
+  "exposeToAgent": true,
+  "agentDesc": "通用 SVN 原子操作：unlock、cleanup、update、switch、checkout、status、revert 与 add。",
+  "command": "{python} {toolsetRoot}/toolset.py svn-tool --project-root {projectRoot}",
+  "params": "--action {action} --url {url} --revision {revision} --paths {paths} --rule {rule} --rules-file {rulesFile}",
+  "cwd": "{projectRoot}",
+  "runMode": "captured",
+  "mutex": "svn-write",
+  "concurrency": ["svn-io"],
+  "lockPolicy": "stop",
+  "paramDefs": [
+    {
+      "name": "action",
+      "label": "SVN 操作",
+      "required": true,
+      "allowCustom": false,
+      "default": "cleanup",
+      "options": [
+        { "value": "unlock", "label": "仅解锁（轻量）", "desc": "仅执行 svn cleanup 解除工作副本锁，不做耗时的 pristine 瘦身" },
+        { "value": "cleanup", "label": "清理并瘦身", "desc": "执行 svn cleanup + --vacuum-pristines" },
+        { "value": "update", "label": "更新工作副本", "desc": "svn update --accept postpone" },
+        { "value": "revert", "label": "还原指定路径或规则", "desc": "按 paths 或 rulesFile 中的 rule 还原本地修改" },
+        { "value": "add", "label": "登记新增文件", "desc": "将 paths 下未受控文件执行 svn add --force" },
+        { "value": "switch", "label": "切换分支 URL", "desc": "需填写目标 SVN URL" },
+        { "value": "checkout", "label": "检出工作副本", "desc": "需填写目标 SVN URL，允许目录尚不存在" },
+        { "value": "status", "label": "查看状态", "desc": "检查本地工作副本改动摘要" }
+      ]
+    },
+    { "name": "url", "label": "目标 URL（switch/checkout 时必填）", "required": false, "allowCustom": true },
+    { "name": "revision", "label": "修订号（留空为 HEAD）", "required": false, "allowCustom": true },
+    { "name": "paths", "label": "相对路径清单（revert/add 用，逗号或分号分隔）", "required": false, "allowCustom": true },
+    { "name": "rule", "label": "规则集名称（revert 用，需配合 rulesFile）", "required": false, "allowCustom": true },
+    { "name": "rulesFile", "label": "规则文件路径（TOML，revert --rule 用）", "required": false, "allowCustom": true }
+  ]
+}

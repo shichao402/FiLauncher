@@ -1,0 +1,23 @@
+{
+  "name": "fi-working-copy-pool",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "FiLauncher SVN working-copy pool engine",
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "esbuild": "^0.25.12",
+    "smol-toml": "^1.9.1",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.7"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "filauncher.release-manifest/1",
+  "installRootEnv": "LOCALAPPDATA",
+  "flavors": {
+    "stable": {
+      "displayName": "FiLauncher",
+      "installDir": "FiLauncher",
+      "identifier": "com.firoyang.filauncher",
+      "dataDir": "FiLauncher",
+      "iconSuffix": ""
+    },
+    "dev": {
+      "displayName": "FiLauncher Dev",
+      "installDir": "FiLauncher Dev",
+      "identifier": "com.firoyang.filauncher.dev",
+      "dataDir": "FiLauncher Dev Data",
+      "iconSuffix": "-dev"
+    }
+  }
+}

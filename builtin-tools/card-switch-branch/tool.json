@@ -1,0 +1,43 @@
+{
+  "kind": "tool",
+  "label": "卡片分支切换与同步",
+  "category": "general",
+  "internal": true,
+  "projectTarget": "required",
+  "deps": ["python"],
+  "description": "内部原子工具（供切分支工具链首尾调用，不直接暴露给用户）：池化卡通过池引擎切换/复用槽位并原子更新 branch 链接，直连卡刷新目录 VCS 分支探针并按规则自动同步卡片名称。",
+  "command": "{python} {toolsetRoot}/toolset.py card-switch-branch --project-id {projectId}",
+  "params": "--action {action} --branch {branch} --revision {revision} --type {type} --rename {rename}",
+  "cwd": "{toolsetRoot}",
+  "runMode": "captured",
+  "lockPolicy": "stop",
+  "paramDefs": [
+    {
+      "name": "action",
+      "label": "动作",
+      "required": true,
+      "allowCustom": false,
+      "default": "switch",
+      "options": [
+        { "value": "prepare-target", "label": "预切目标（池化卡切槽改链，直连卡跳过）" },
+        { "value": "switch", "label": "完整切换目标分支" },
+        { "value": "sync", "label": "同步分支探针与卡片名称" }
+      ]
+    },
+    { "name": "branch", "label": "目标分支", "required": false, "allowCustom": true },
+    { "name": "revision", "label": "修订号", "required": false, "allowCustom": true },
+    { "name": "type", "label": "检出规模", "required": false, "allowCustom": true },
+    {
+      "name": "rename",
+      "label": "改名策略",
+      "required": false,
+      "allowCustom": false,
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "自动（未手工改名则随分支更新）" },
+        { "value": "always", "label": "始终改为目标分支名" },
+        { "value": "never", "label": "保持当前卡片名" }
+      ]
+    }
+  ]
+}

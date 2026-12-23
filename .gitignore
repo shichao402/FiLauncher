@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.deps-ok
+
+# FiLauncher build/runtime products
+launcher/node_modules/
+pool-engine/node_modules/
+launcher/dist/
+launcher/src-tauri/target/
+launcher/src-tauri/resources/
+launcher/src-tauri/gen/
+
+# Relkit / CI products
+.relkit/
+.ci-tools/
+logs/
+dist/
+!pool-engine/dist/
+launcher/src-tauri/binaries/
