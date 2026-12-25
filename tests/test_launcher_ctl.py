@@ -973,6 +973,40 @@ class LauncherCtlTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["version"], "0.9.0")
 
+    def test_tool_source_status_and_sync(self) -> None:
+        self.srv.route("GET", "/api/tool-source", lambda _p, _b: (200, {
+            "source": {"url": "git@example.com:team/OSGToolset.git"},
+            "root": "C:\\FiLauncher\\tool-source",
+            "synced": True,
+            "tools": [{"id": "osg-bundle-video"}, {"id": "osg-abru"}],
+        }))
+        self.srv.route("POST", "/api/tool-source/sync", lambda _p, _b: (200, {
+            "ok": True,
+            "status": "已更新：Already up to date.",
+            "tools": [{"id": "osg-bundle-video"}, {"id": "osg-abru"}],
+        }))
+
+        rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "status", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        st = json.loads(out)
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["synced"])
+        self.assertEqual(len(st["tools"]), 2)
+
+        rc, out_text, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "status"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertIn("synced:  yes", out_text)
+
+        rc, out_sync, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        sy = json.loads(out_sync)
+        self.assertTrue(sy["ok"])
+        self.assertIn("已更新", sy["status"])
+
+        rc, out_sync_text, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertIn("OK  已更新", out_sync_text)
+
 
 if __name__ == "__main__":
     unittest.main()

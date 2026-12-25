@@ -474,7 +474,17 @@ export async function reconcile(pool: Pool): Promise<string[]> {
       if (error instanceof Cancelled) throw error;
       info = undefined;
     }
-    if (!info || sameUrl(info.url, seen.url) || sameUrl(info.url, branchUrl(pool.config, seen.branch))) continue;
+    if (!info) continue;
+    if (sameUrl(info.url, seen.url) || sameUrl(info.url, branchUrl(pool.config, seen.branch))) {
+      if (typeof info.revision === "number" && info.revision !== seen.revision) {
+        await mutate(pool.paths, (state) => {
+          const slot = state.slots.find((s) => s.id === seen.id);
+          if (!same(slot)) return;
+          slot.revision = info!.revision;
+        });
+      }
+      continue;
+    }
     const url = info.url;
     const actual = branchFromUrl(pool.config, url) ?? "";
     let st: Awaited<ReturnType<typeof svnStatus>> | undefined;
@@ -977,7 +987,30 @@ export async function unholdSlot(pool: Pool, branch: string, holdId: string, con
     } catch { /* 旧入口清理失败不阻断解除 */ }
   }
   if (result.leaseReleased) appendHistory(pool.paths, { at: now.toISOString(), action: "release", branch, slot: result.slot });
+  if (result.slot) await syncSlotRevisionFromDisk(pool, result.slot);
   return result;
+}
+
+/** 尽力读取单槽当前磁盘 SVN revision 并回写状态（同分支且 revision 变化时更新），供后续按最接近版本选槽。 */
+async function syncSlotRevisionFromDisk(pool: Pool, slotId: string): Promise<void> {
+  const seen = readState(pool.paths).slots.find((s) => s.id === slotId);
+  if (!seen || seen.phase !== "ready" || seen.op || !seen.branch) return;
+  const wc = slotDir(pool.paths, seen);
+  if (!existsSync(path.join(wc, ".svn"))) return;
+  let info: Awaited<ReturnType<typeof svnInfo>>;
+  try {
+    info = await svnInfo(svnCtx(pool), wc);
+  } catch (error) {
+    if (error instanceof Cancelled) throw error;
+    return;
+  }
+  if (!info || typeof info.revision !== "number" || info.revision === seen.revision) return;
+  if (!sameUrl(info.url, seen.url) && !sameUrl(info.url, branchUrl(pool.config, seen.branch))) return;
+  await mutate(pool.paths, (state) => {
+    const slot = state.slots.find((s) => s.id === slotId);
+    if (!slot || slot.phase !== "ready" || slot.op || slot.branch !== seen.branch || slot.copy !== seen.copy) return;
+    slot.revision = info!.revision;
+  });
 }
 
 // ---------------------------------------------------------------- gc

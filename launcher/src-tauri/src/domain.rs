@@ -2086,6 +2086,7 @@ fn engine_catalog_specs() -> Vec<Value> {
         json!({"id":"claim","kind":"engine","label":"占位认领席位","category":"engine","summary":"为工作区登记通用占位描述（summary/detail/ref/owner/tone），支持防重占与 VCS 脏检查"}),
         json!({"id":"unclaim","kind":"engine","label":"释放席位占位","category":"engine","summary":"清除工作区当前占位描述（默认检查 VCS 干净，幂等释放）"}),
         json!({"id":"vhdx","kind":"engine","label":"管理差分 VHDX 子盘","category":"engine","summary":"查询池内 VHDX 母盘/子盘状态、秒级重置子盘回干净母盘、或审计子盘空间占用"}),
+        json!({"id":"tool-source","kind":"engine","label":"外部工具源管理","category":"engine","summary":"查看或同步外部工具源 git 仓库到本地缓存（GET/POST /api/tool-source[/sync]）"}),
         json!({"id":"exec","kind":"engine","label":"作用域执行命令","category":"engine","summary":"CLI 包装：resolve → hold(PID+TTL) → 注入路径/版本环境变量执行命令 → finally unhold"}),
         json!({"id":"catalog","kind":"engine","label":"简要能力目录（L1）","category":"engine","summary":"列出引擎原语与允许外部调用的工具简要摘要，支持 ?q= 关键词筛选"}),
         json!({"id":"describe","kind":"engine","label":"详细用法说明（L2）","category":"engine","summary":"查看单个引擎原语或工具的完整参数 Schema、前置条件、示例与错误码"}),
@@ -2270,6 +2271,17 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
                 format!("launcher-ctl vhdx audit --link {link_hint} --json")
             ],
             "errorCodes": ["INVALID_PARAMS", "NO_MATCHING_WORKSPACE", "WORKSPACE_UNMOUNTED", "REQUEST_REJECTED"]
+        })),
+        "tool-source" => Some(json!({
+            "ok": true, "kind": "engine", "id": "tool-source", "label": "外部工具源管理",
+            "summary": "查看或同步外部工具源 git 仓库到本地缓存（POST /api/tool-source/sync）。",
+            "preconditions": ["FiLauncher 正在运行"],
+            "http": {"method": "GET/POST", "path": "/api/tool-source[/sync]", "bodySchema": {}},
+            "cliExamples": [
+                "launcher-ctl tool-source status --json",
+                "launcher-ctl tool-source sync --json"
+            ],
+            "errorCodes": ["INVALID_PARAMS", "REQUEST_REJECTED"]
         })),
         "exec" => Some(json!({
             "ok": true, "kind": "engine", "id": "exec", "label": "作用域执行命令",

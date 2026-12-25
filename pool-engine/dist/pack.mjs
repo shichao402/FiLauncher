@@ -4036,7 +4036,17 @@ async function reconcile(pool) {
       if (error instanceof Cancelled) throw error;
       info = void 0;
     }
-    if (!info || sameUrl(info.url, seen.url) || sameUrl(info.url, branchUrl(pool.config, seen.branch))) continue;
+    if (!info) continue;
+    if (sameUrl(info.url, seen.url) || sameUrl(info.url, branchUrl(pool.config, seen.branch))) {
+      if (typeof info.revision === "number" && info.revision !== seen.revision) {
+        await mutate(pool.paths, (state) => {
+          const slot = state.slots.find((s) => s.id === seen.id);
+          if (!same(slot)) return;
+          slot.revision = info.revision;
+        });
+      }
+      continue;
+    }
     const url = info.url;
     const actual = branchFromUrl(pool.config, url) ?? "";
     let st;
@@ -4476,7 +4486,28 @@ async function unholdSlot(pool, branch2, holdId, confirmClosed, releaseLease, co
     }
   }
   if (result.leaseReleased) appendHistory(pool.paths, { at: now.toISOString(), action: "release", branch: branch2, slot: result.slot });
+  if (result.slot) await syncSlotRevisionFromDisk(pool, result.slot);
   return result;
+}
+async function syncSlotRevisionFromDisk(pool, slotId) {
+  const seen = readState(pool.paths).slots.find((s) => s.id === slotId);
+  if (!seen || seen.phase !== "ready" || seen.op || !seen.branch) return;
+  const wc = slotDir(pool.paths, seen);
+  if (!existsSync6(path12.join(wc, ".svn"))) return;
+  let info;
+  try {
+    info = await svnInfo(svnCtx(pool), wc);
+  } catch (error) {
+    if (error instanceof Cancelled) throw error;
+    return;
+  }
+  if (!info || typeof info.revision !== "number" || info.revision === seen.revision) return;
+  if (!sameUrl(info.url, seen.url) && !sameUrl(info.url, branchUrl(pool.config, seen.branch))) return;
+  await mutate(pool.paths, (state) => {
+    const slot = state.slots.find((s) => s.id === slotId);
+    if (!slot || slot.phase !== "ready" || slot.op || slot.branch !== seen.branch || slot.copy !== seen.copy) return;
+    slot.revision = info.revision;
+  });
 }
 async function gc2(pool) {
   const report = { recovered: await recover(pool), retired: [], pendingShrink: [], links: [], patches: 0, errors: [] };

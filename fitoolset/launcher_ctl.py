@@ -1930,6 +1930,35 @@ def _cmd_vhdx_audit(client: LauncherClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_tool_source_status(client: LauncherClient, args: argparse.Namespace) -> int:
+    data = client.request("GET", "/api/tool-source", timeout=30.0)
+    if args.as_json:
+        payload = {"ok": True, **(data if isinstance(data, dict) else {"data": data})}
+        _print_json(payload)
+    else:
+        src = data.get("source") if isinstance(data, dict) and isinstance(data.get("source"), dict) else {}
+        tools = data.get("tools") if isinstance(data, dict) and isinstance(data.get("tools"), list) else []
+        synced = bool(data.get("synced")) if isinstance(data, dict) else False
+        print(f"url:     {src.get('url') or '-'}")
+        print(f"root:    {data.get('root') or '-'}" if isinstance(data, dict) else "root:    -")
+        print(f"synced:  {'yes' if synced else 'no'}")
+        print(f"tools:   {len(tools)}")
+    return EXIT_OK
+
+
+def _cmd_tool_source_sync(client: LauncherClient, args: argparse.Namespace) -> int:
+    timeout = validate_positive_float(args.timeout, "--timeout")
+    data = client.request("POST", "/api/tool-source/sync", {}, timeout=timeout)
+    if args.as_json:
+        payload = {"ok": True, **(data if isinstance(data, dict) else {"data": data})}
+        _print_json(payload)
+    else:
+        status = str(data.get("status") or "同步完成") if isinstance(data, dict) else "同步完成"
+        tools = data.get("tools") if isinstance(data, dict) and isinstance(data.get("tools"), list) else []
+        print(f"OK  {status} (tools={len(tools)})")
+    return EXIT_OK
+
+
 # ---------- Argument parser ----------
 
 
@@ -2198,6 +2227,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_vhdx_audit.add_argument("--timeout", type=float, default=180.0, help="HTTP 超时秒数（默认 180）")
     p_vhdx_audit.set_defaults(handler=_cmd_vhdx_audit)
 
+    # tool-source
+    p_ts = sub.add_parser("tool-source", help="查询或同步外部工具源 git 仓库")
+    _add_common_options(p_ts, is_subparser=True)
+    ts_sub = p_ts.add_subparsers(dest="tool_source_command", metavar="<action>")
+
+    p_ts_status = ts_sub.add_parser("status", help="查看外部工具源配置与已同步工具数量")
+    _add_common_options(p_ts_status, is_subparser=True)
+    p_ts_status.set_defaults(handler=_cmd_tool_source_status)
+
+    p_ts_sync = ts_sub.add_parser("sync", help="拉取并同步外部工具源 git 仓库到本地缓存")
+    _add_common_options(p_ts_sync, is_subparser=True)
+    p_ts_sync.add_argument("--timeout", type=float, default=120.0, help="HTTP 超时秒数（默认 120）")
+    p_ts_sync.set_defaults(handler=_cmd_tool_source_sync)
+
     # remotes
     p_remotes = sub.add_parser("remotes", help="管理已保存的远端 filauncherd 节点")
     _add_common_options(p_remotes, is_subparser=True)
@@ -2253,7 +2296,7 @@ def main(argv: list[str] | None = None) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:
         return _emit_error(
-            CtlError("请指定子命令（health / list / resolve / inspect / tools / catalog / describe / hold / unhold / exec / run / seat / remotes）", "INVALID_PARAMS", EXIT_INVALID_PARAMS),
+            CtlError("请指定子命令（health / list / resolve / inspect / tools / catalog / describe / hold / unhold / exec / run / seat / vhdx / tool-source / remotes）", "INVALID_PARAMS", EXIT_INVALID_PARAMS),
             as_json,
         )
 
