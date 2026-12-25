@@ -61,6 +61,7 @@ pub fn start_vhdx_reconcile(state: &Shared) {
         if !has_pools { return; }
         let req = json!({
             "action": "vhdx-reconcile-mounts",
+            "auditSource": "startup",
             "settings": settings,
             "project": {"id": "vhdx-reconcile", "origin": "tool"},
         });
@@ -413,7 +414,34 @@ pub fn dispatch(state: &Shared, method: &str, id: &str, body: Value) -> Result<V
                     }
                 }
                 let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-                let payload = engine_call(&engine, &root, "vhdx-config-set", &refs)?;
+                let payload = match engine_call(&engine, &root, "vhdx-config-set", &refs) {
+                    Ok(p) => {
+                        let summary = p.get("summary").and_then(|s| s.as_str()).unwrap_or("已更新 [vhdx] 配置");
+                        crate::logs::record_vhdx_event(state, json!({
+                            "source": "api",
+                            "action": action,
+                            "poolId": id,
+                            "poolRoot": root,
+                            "ok": true,
+                            "summary": summary,
+                            "detail": body,
+                        }));
+                        p
+                    }
+                    Err(err) => {
+                        crate::logs::record_vhdx_event(state, json!({
+                            "source": "api",
+                            "action": action,
+                            "poolId": id,
+                            "poolRoot": root,
+                            "ok": false,
+                            "summary": err,
+                            "error": err,
+                            "detail": body,
+                        }));
+                        return Err(err);
+                    }
+                };
                 let mut v = view(&engine, &root)?;
                 sync_view_to_model(state, &root, &v);
                 attach_vhdx_view(state, &root, &mut v);
@@ -483,6 +511,8 @@ pub fn dispatch(state: &Shared, method: &str, id: &str, body: Value) -> Result<V
                 };
                 let mut req = json!({
                     "action": py_action,
+                    "auditSource": "api",
+                    "poolId": id,
                     "poolRoot": root,
                     "settings": settings,
                     "project": {"id": format!("vhdx:{id}"), "origin": "tool"},

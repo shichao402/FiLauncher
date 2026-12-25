@@ -1007,6 +1007,43 @@ class LauncherCtlTests(unittest.TestCase):
         self.assertEqual(rc, launcher_ctl.EXIT_OK)
         self.assertIn("OK  已更新", out_sync_text)
 
+    def test_vhdx_events_cli_filters_and_formats_table(self) -> None:
+        self.srv.route("GET", "/api/vhdx/events", lambda path, _b: (200, {
+            "ok": True,
+            "totalMatched": 1,
+            "limit": 10,
+            "echoPath": path,
+            "items": [{
+                "ts": "2026-12-26T02:35:00.123+08:00",
+                "action": "vhdx-slot-reset",
+                "slot": "s05",
+                "ok": True,
+                "sizeBeforeGB": 12.5,
+                "sizeAfterGB": 0.05,
+                "durationMs": 4321,
+                "summary": "已重置 VHDX 子盘 s05",
+            }],
+        }))
+
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "vhdx", "events", "--limit", "10", "--action", "vhdx-slot-reset",
+            "--slot", "s05", "--errors-only", "--q", "重置", "--json",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        data = json.loads(out)
+        self.assertEqual(data["totalMatched"], 1)
+        self.assertIn("limit=10", data["echoPath"])
+        self.assertIn("action=vhdx-slot-reset", data["echoPath"])
+        self.assertIn("slot=s05", data["echoPath"])
+        self.assertIn("errorsOnly=true", data["echoPath"])
+
+        rc_t, out_t, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "events", "--limit", "10"])
+        self.assertEqual(rc_t, launcher_ctl.EXIT_OK)
+        self.assertIn("vhdx-slot-reset", out_t)
+        self.assertIn("12.5->0.05G", out_t)
+        self.assertIn("4321", out_t)
+
 
 if __name__ == "__main__":
     unittest.main()

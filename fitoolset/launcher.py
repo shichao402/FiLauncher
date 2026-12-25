@@ -644,10 +644,11 @@ def _slot_is_ephemeral_clean(ctx: ToolContext, slot: dict, occupied_slot_ids: se
 
 
 def vhdx_reconcile_mounts(ctx: ToolContext, settings: dict) -> dict:
+    checked_count = 0
     remounted: list[dict] = []
     errors: list[dict] = []
     if os.name != "nt":
-        return {"summary": "非 Windows 平台跳过 VHDX 重挂", "remounted": [], "errors": []}
+        return {"summary": "非 Windows 平台跳过 VHDX 重挂", "checkedCount": 0, "remounted": [], "errors": []}
     roots: list[str] = []
     seen_roots: set[str] = set()
     for pool in settings.get("pools") or []:
@@ -665,12 +666,16 @@ def vhdx_reconcile_mounts(ctx: ToolContext, settings: dict) -> dict:
     if roots:
         try:
             res = vhdx_mod.reconcile_mounts(roots)
+            checked_count = int(res.get("checkedCount") or 0)
             remounted.extend(res.get("remounted") or [])
             errors.extend(res.get("errors") or [])
         except Exception as exc:
             errors.append({"storeRoots": roots, "error": str(exc)})
-    summary = f"VHDX 自动重挂完成：恢复 {len(remounted)} 个子盘" + (f"，错误 {len(errors)} 个" if errors else "")
-    return {"summary": summary, "remounted": remounted, "errors": errors}
+    summary = (
+        f"VHDX 自动重挂完成：检查 {checked_count} 个子盘，恢复 {len(remounted)} 个"
+        + (f"，错误 {len(errors)} 个" if errors else "")
+    )
+    return {"summary": summary, "checkedCount": checked_count, "remounted": remounted, "errors": errors}
 
 
 def vhdx_slot_reset(ctx: ToolContext, settings: dict, request: dict) -> dict:
@@ -720,7 +725,19 @@ def vhdx_slot_reset(ctx: ToolContext, settings: dict, request: dict) -> dict:
             "--vhdx-path", str(res.get("vhdx") or vmeta.get("vhdxPath") or ""),
             "--block-size-mb", str(child_bs),
         ])
-    return {"summary": f"已重置 VHDX 子盘 {slot_id}（{res.get('createMethod')}，{res.get('elapsedMs')}ms）", "reset": res}
+    return {
+        "summary": f"已重置 VHDX 子盘 {slot_id}（{res.get('createMethod')}，{res.get('elapsedMs')}ms）",
+        "slot": slot_id,
+        "baseKey": str(vmeta.get("base") or ""),
+        "child": str(vmeta.get("child") or slot_id),
+        "vhdxPath": str(res.get("vhdx") or vmeta.get("vhdxPath") or ""),
+        "sizeBeforeGB": res.get("sizeBeforeGB"),
+        "sizeAfterGB": res.get("sizeAfterGB"),
+        "createMethod": res.get("createMethod"),
+        "degraded": res.get("degraded"),
+        "elapsedMs": res.get("elapsedMs"),
+        "reset": res,
+    }
 
 
 def vhdx_slot_audit(ctx: ToolContext, settings: dict, request: dict) -> dict:
@@ -744,7 +761,16 @@ def vhdx_slot_audit(ctx: ToolContext, settings: dict, request: dict) -> dict:
         )
     except vhdx_mod.VhdxError as exc:
         raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
-    return {"summary": f"完成 {slot_id} VHDX 空间审计（{audit['batSummary']['fileSizeGB']} GiB）", "audit": audit}
+    size_before_gb = (audit.get("batSummary") or {}).get("fileSizeGB") if isinstance(audit, dict) else None
+    return {
+        "summary": f"完成 {slot_id} VHDX 空间审计（{size_before_gb} GiB）",
+        "slot": slot_id,
+        "baseKey": str(vmeta.get("base") or ""),
+        "child": str(vmeta.get("child") or slot_id),
+        "vhdxPath": str(vmeta.get("vhdxPath") or ""),
+        "sizeBeforeGB": size_before_gb,
+        "audit": audit,
+    }
 
 
 def vhdx_base_list(ctx: ToolContext, settings: dict, request: dict) -> dict:
@@ -1133,16 +1159,19 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
     # Phase 1: read-only inspection across same-branch child slots only.
     # Never touch affinity-branch children (different branch) or mutate anything before checks finish.
     candidates: list[dict] = []
+    skipped_followers: list[dict] = []
     for slot in view.get("slots") or []:
         vmeta = slot.get("vhdx")
         if not isinstance(vmeta, dict) or vmeta.get("base") != base_key:
             continue
+        slot_id = str(slot["id"])
         slot_branch = str(slot.get("branch") or "").strip()
         if not base_branch or (slot_branch != base_branch and branch_dir_name(slot_branch) != base_branch_norm):
+            skipped_followers.append({"slotId": slot_id, "branch": slot_branch, "reason": "different_branch"})
             continue
         if not _slot_is_ephemeral_clean(ctx, slot, occupied_ids):
+            skipped_followers.append({"slotId": slot_id, "branch": slot_branch, "reason": "occupied_or_dirty"})
             continue
-        slot_id = str(slot["id"])
         candidates.append({
             "slotId": slot_id,
             "branch": slot_branch,
@@ -1171,6 +1200,7 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
                 )
                 hold_acquired = True
             except ToolError:
+                skipped_followers.append({"slotId": cand["slotId"], "branch": cand["branch"], "reason": "hold_failed"})
                 continue
         try:
             vhdx_mod.destroy_child(base_store, cand["childName"], force_unmount=False)
@@ -1180,6 +1210,7 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
                     pool_call(ctx, settings, cand["ident"], "unhold", ["--hold-id", cand["holdId"], "--confirm-closed"])
                 except ToolError:
                     pass
+            skipped_followers.append({"slotId": cand["slotId"], "branch": cand["branch"], "reason": "destroy_failed"})
             continue
         if hold_acquired:
             held.append(cand)
@@ -1211,14 +1242,16 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
             except ToolError:
                 pass
         raise
+    skip_note = f"，跳过 {len(skipped_followers)} 个" if skipped_followers else ""
     return {
-        "summary": f"隐藏母盘 {base_key} 进入 {res['mode']} 维护模式（挂载于 {res['mount']}，暂退干净跟随子盘 {len(detached)} 个）",
+        "summary": f"隐藏母盘 {base_key} 进入 {res['mode']} 维护模式（挂载于 {res['mount']}，暂退干净跟随子盘 {len(detached)} 个{skip_note}）",
         "useVhdxBase": True,
         "baseKey": base_key,
         "baseStore": str(base_store),
         "mode": res["mode"],
         "mountPath": res["mount"],
         "detachedFollowers": detached,
+        "skippedFollowers": skipped_followers,
     }
 
 
@@ -1313,6 +1346,7 @@ def mount_branch(ctx: ToolContext, settings: dict, project: dict,
         wc_type = _infer_workcopy_type(pool_cfg, _read_pool_toml_tags(root), physical)
     ctx.progress(f"正在准备工作副本 {project['branch']}（{slot_id}{'，' + wc_type if wc_type else ''}）")
     created_vhdx: tuple[Path, str] | None = None
+    created_vhdx_meta: dict | None = None
     vhdx_cfg = _pool_vhdx_config(root)
     if vhdx_cfg and os.name == "nt" and not slot.get("vhdx") and not _is_existing_vcs_dir(physical):
         base_key, base_store = _vhdx_base_store(vhdx_cfg, str(project.get("branch") or ""), link_name, allow_pattern=True)
@@ -1328,6 +1362,17 @@ def mount_branch(ctx: ToolContext, settings: dict, project: dict,
                     block_size_mb=child_bs,
                 )
                 created_vhdx = (base_store, slot_id)
+                created_vhdx_meta = {
+                    "poolRoot": root,
+                    "slot": slot_id,
+                    "baseKey": base_key,
+                    "child": slot_id,
+                    "vhdxPath": str(child_res.get("vhdx") or ""),
+                    "sizeAfterGB": child_res.get("sizeAfterGB"),
+                    "createMethod": child_res.get("createMethod"),
+                    "degraded": child_res.get("degraded"),
+                    "elapsedMs": child_res.get("elapsedMs"),
+                }
                 pool_run(ctx, settings, root, "slot-bind-vhdx", [
                     "--slot", slot_id,
                     "--base", base_key,
@@ -1361,6 +1406,8 @@ def mount_branch(ctx: ToolContext, settings: dict, project: dict,
     completed_slot = next((s for s in completed_view.get("slots", []) if s.get("id") == slot_id), slot)
     if physical and not ctx.dry_run:
         _run_post_mount_hooks(ctx, settings, project, pool_cfg, completed_view, completed_slot, Path(physical))
+    if created_vhdx_meta is not None and isinstance(completed, dict):
+        completed["vhdxCreated"] = created_vhdx_meta
     return completed
 
 

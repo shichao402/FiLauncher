@@ -21,6 +21,9 @@ use std::{
 pub const DEFAULT_RETENTION_DAYS: u64 = 14;
 pub const DEFAULT_MAX_TOTAL_MB: u64 = 500;
 pub const DEFAULT_MAX_FILE_MB: u64 = 50;
+pub const VHDX_EVENTS_FILE: &str = "vhdx-events.jsonl";
+pub const VHDX_EVENTS_BACKUP: &str = "vhdx-events.1.jsonl";
+pub const VHDX_EVENTS_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 const WRITE_BUF_BYTES: usize = 256 * 1024;
 const READ_BUF_BYTES: usize = 64 * 1024;
@@ -173,6 +176,211 @@ pub struct LogRunMeta {
 fn index_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn vhdx_events_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn vhdx_events_path(dir: &Path) -> PathBuf { dir.join(VHDX_EVENTS_FILE) }
+fn vhdx_events_backup_path(dir: &Path) -> PathBuf { dir.join(VHDX_EVENTS_BACKUP) }
+
+pub fn record_vhdx_event_in_dir(dir: &Path, mut event: Value) {
+    if !event.is_object() { return; }
+    let local_now = Local::now();
+    let obj = event.as_object_mut().unwrap();
+    if !obj.contains_key("ts") {
+        obj.insert("ts".into(), json!(local_now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+    }
+    if !obj.contains_key("tsMs") {
+        obj.insert("tsMs".into(), json!(now_ms()));
+    }
+    let Ok(line) = serde_json::to_string(&event) else { return; };
+    let _guard = vhdx_events_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::create_dir_all(dir);
+    let path = vhdx_events_path(dir);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= VHDX_EVENTS_MAX_BYTES {
+            let backup = vhdx_events_backup_path(dir);
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&path, &backup);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn record_vhdx_event(state: &Shared, event: Value) {
+    let Ok(m) = state.model.lock() else { return; };
+    let dir = logs_root(&state.home, &m.settings);
+    drop(m);
+    record_vhdx_event_in_dir(&dir, event);
+}
+
+pub fn query_vhdx_events_in_dir(dir: &Path, query: &HashMap<String, String>) -> Result<Value, String> {
+    let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).clamp(1, 500);
+    let actions: HashSet<String> = query.get("action")
+        .map(|s| s.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
+    let pool_filter = query.get("poolId").map(|s| s.trim()).unwrap_or("");
+    let slot_filter = query.get("slot").map(|s| s.trim()).unwrap_or("");
+    let base_filter = query.get("baseKey").map(|s| s.trim()).unwrap_or("");
+    let errors_only = query.get("errorsOnly").is_some_and(|s| s == "true" || s == "1");
+    let kw = query.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+
+    let _guard = vhdx_events_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut items: Vec<Value> = Vec::new();
+    let mut total_matched: usize = 0;
+
+    let read_file_rev = |p: &Path, items: &mut Vec<Value>, total_matched: &mut usize| {
+        let Ok(raw) = fs::read_to_string(p) else { return; };
+        for line in raw.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue; };
+            if !actions.is_empty() {
+                let act = v["action"].as_str().unwrap_or("");
+                if !actions.contains(act) { continue; }
+            }
+            if !pool_filter.is_empty() && v["poolId"].as_str().unwrap_or("") != pool_filter { continue; }
+            if !slot_filter.is_empty() && v["slot"].as_str().unwrap_or("") != slot_filter { continue; }
+            if !base_filter.is_empty() && v["baseKey"].as_str().unwrap_or("") != base_filter { continue; }
+            if errors_only && v["ok"].as_bool() == Some(true) { continue; }
+            if !kw.is_empty() && !trimmed.to_lowercase().contains(&kw) { continue; }
+            *total_matched += 1;
+            if items.len() < limit {
+                items.push(v);
+            }
+        }
+    };
+
+    let active_path = vhdx_events_path(dir);
+    read_file_rev(&active_path, &mut items, &mut total_matched);
+    let backup_path = vhdx_events_backup_path(dir);
+    if backup_path.exists() {
+        read_file_rev(&backup_path, &mut items, &mut total_matched);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "items": items,
+        "totalMatched": total_matched,
+        "limit": limit,
+        "file": normalize_root(&active_path.to_string_lossy()),
+    }))
+}
+
+pub fn query_vhdx_events(state: &Shared, query: &HashMap<String, String>) -> Result<Value, String> {
+    let dir = {
+        let m = state.model.lock().map_err(|_| "状态锁异常")?;
+        logs_root(&state.home, &m.settings)
+    };
+    query_vhdx_events_in_dir(&dir, query)
+}
+
+pub fn write_oneshot_log_in_dir(
+    logs_dir: &Path,
+    meta: &StartMeta,
+    state_str: &str,
+    exit_code: Option<i32>,
+    message: &str,
+    duration_ms: u64,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(String, String), String> {
+    let local_now = Local::now();
+    let date_dir = local_now.format("%Y-%m-%d").to_string();
+    let time_prefix = local_now.format("%H%M%S").to_string();
+    let run_id = meta.task_id.clone();
+    let short_id: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    let tool_slug = sanitize_slug(&meta.tool_id, 28);
+    let target_slug = sanitize_slug(&meta.target, 28);
+    let file_name = format!("{time_prefix}_{tool_slug}_{target_slug}_{short_id}.log");
+    let rel_path = format!("{date_dir}/{file_name}");
+    let full_path = logs_dir.join(&date_dir).join(&file_name);
+    if let Some(parent) = full_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建日志目录：{e}"))?;
+    }
+    let now_ts = now_ms();
+    let started_ts = now_ts.saturating_sub(duration_ms);
+    let ts_str = local_now.format("%H:%M:%S%.3f").to_string();
+    let mut body = format!(
+        "=== Run Info ===\nrunId:     {run_id}\ntool:      {} ({})\ntarget:    {}{}\ncommand:   {}\ncwd:       {}\nstartedAt: {}\n================\n",
+        meta.tool_id,
+        meta.tool_label,
+        meta.target,
+        if meta.target_path.is_empty() { String::new() } else { format!(" ({})", meta.target_path) },
+        if meta.command.is_empty() { "(sync)" } else { &meta.command },
+        if meta.cwd.is_empty() { "-" } else { &meta.cwd },
+        local_now.format("%Y-%m-%d %H:%M:%S%.3f"),
+    );
+    let mut line_count: u64 = 0;
+    for line in stdout.lines() {
+        body.push_str(&format!("[{ts_str}][OUT] {}\n", collapse_cr(line)));
+        line_count += 1;
+    }
+    for line in stderr.lines() {
+        body.push_str(&format!("[{ts_str}][ERR] {}\n", collapse_cr(line)));
+        line_count += 1;
+    }
+    body.push_str(&format!(
+        "=== Finished ===\nstate:      {state_str}\nexitCode:   {}\ndurationMs: {duration_ms}\nmessage:    {message}\n================\n",
+        exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
+    ));
+    let bytes = body.as_bytes().len() as u64;
+    fs::write(&full_path, body.as_bytes()).map_err(|e| format!("写入日志文件失败：{e}"))?;
+
+    let entry = LogRunMeta {
+        id: run_id.clone(),
+        task_id: meta.task_id.clone(),
+        tool_id: meta.tool_id.clone(),
+        tool_label: meta.tool_label.clone(),
+        action: meta.action.clone(),
+        project_id: meta.project_id.clone(),
+        target: meta.target.clone(),
+        target_path: meta.target_path.clone(),
+        command: meta.command.clone(),
+        cwd: meta.cwd.clone(),
+        state: state_str.to_owned(),
+        exit_code,
+        message: message.to_owned(),
+        started_at: started_ts,
+        finished_at: Some(now_ts),
+        duration_ms: Some(duration_ms),
+        rel_path: rel_path.clone(),
+        bytes,
+        lines: line_count,
+        truncated: false,
+        dropped_disk_lines: 0,
+        pinned: false,
+        artifacts: Vec::new(),
+        rerun: meta.rerun.clone(),
+    };
+    let _guard = index_lock().lock().unwrap();
+    let mut items = load_index_unlocked(logs_dir);
+    items.retain(|it| it.id != run_id);
+    items.insert(0, entry);
+    save_index_unlocked(logs_dir, &items)?;
+    Ok((run_id, rel_path))
+}
+
+pub fn write_oneshot_log(
+    state: &Shared,
+    meta: &StartMeta,
+    state_str: &str,
+    exit_code: Option<i32>,
+    message: &str,
+    duration_ms: u64,
+    stdout: &str,
+    stderr: &str,
+) -> Result<(String, String), String> {
+    let logs_dir = {
+        let m = state.model.lock().map_err(|_| "状态锁异常")?;
+        logs_root(&state.home, &m.settings)
+    };
+    write_oneshot_log_in_dir(&logs_dir, meta, state_str, exit_code, message, duration_ms, stdout, stderr)
 }
 
 fn index_file(root: &Path) -> PathBuf { root.join("index.json") }
@@ -1322,5 +1530,101 @@ mod tests {
         assert!(head["hasMoreAfter"].as_bool().unwrap());
         assert!(head["text"].as_str().unwrap().starts_with("[12:00:00.000][OUT] line 0000"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn vhdx_events_record_query_filter_and_rotate() {
+        let tmp = std::env::temp_dir().join(format!("fi-vhdx-ev-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        record_vhdx_event_in_dir(&tmp, json!({
+            "source": "api",
+            "action": "vhdx-slot-reset",
+            "poolId": "pool-a",
+            "slot": "s05",
+            "baseKey": "b01",
+            "sizeBeforeGB": 12.3,
+            "sizeAfterGB": 0.05,
+            "durationMs": 4200,
+            "ok": true,
+            "summary": "reset ok",
+        }));
+        record_vhdx_event_in_dir(&tmp, json!({
+            "source": "startup",
+            "action": "vhdx-reconcile-mounts",
+            "poolId": "",
+            "slot": "",
+            "baseKey": "",
+            "ok": false,
+            "summary": "mount missing",
+            "error": "VHDX missing",
+        }));
+
+        let all = query_vhdx_events_in_dir(&tmp, &HashMap::new()).unwrap();
+        assert_eq!(all["totalMatched"].as_u64(), Some(2));
+        assert_eq!(all["items"][0]["action"].as_str(), Some("vhdx-reconcile-mounts"));
+
+        let mut f_err = HashMap::new();
+        f_err.insert("errorsOnly".into(), "true".into());
+        let errs = query_vhdx_events_in_dir(&tmp, &f_err).unwrap();
+        assert_eq!(errs["totalMatched"].as_u64(), Some(1));
+        assert_eq!(errs["items"][0]["ok"].as_bool(), Some(false));
+
+        let mut f_slot = HashMap::new();
+        f_slot.insert("slot".into(), "s05".into());
+        f_slot.insert("action".into(), "vhdx-slot-reset,other".into());
+        let by_slot = query_vhdx_events_in_dir(&tmp, &f_slot).unwrap();
+        assert_eq!(by_slot["totalMatched"].as_u64(), Some(1));
+        assert_eq!(by_slot["items"][0]["sizeBeforeGB"].as_f64(), Some(12.3));
+
+        // 模拟达到轮转阈值后再次写入
+        let active = vhdx_events_path(&tmp);
+        let pad = "x".repeat(VHDX_EVENTS_MAX_BYTES as usize + 16);
+        fs::write(&active, format!("{{\"action\":\"pad\",\"ok\":true,\"summary\":\"{pad}\"}}\n")).unwrap();
+        record_vhdx_event_in_dir(&tmp, json!({
+            "source": "api",
+            "action": "vhdx-slot-audit",
+            "slot": "s05",
+            "ok": true,
+            "summary": "after rotate",
+        }));
+        assert!(vhdx_events_backup_path(&tmp).exists());
+        let mut f_audit = HashMap::new();
+        f_audit.insert("action".into(), "vhdx-slot-audit".into());
+        let after = query_vhdx_events_in_dir(&tmp, &f_audit).unwrap();
+        assert_eq!(after["totalMatched"].as_u64(), Some(1));
+        assert_eq!(after["items"][0]["summary"].as_str(), Some("after rotate"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_oneshot_log_writes_file_and_index() {
+        let tmp = std::env::temp_dir().join(format!("fi-oneshot-{}", uuid::Uuid::new_v4().simple()));
+        let meta = StartMeta {
+            task_id: "sync-test01".into(),
+            tool_id: "vhdx-slot-reset".into(),
+            tool_label: "vhdx-slot-reset".into(),
+            action: "vhdx-slot-reset".into(),
+            project_id: "vhdx:pool-a".into(),
+            target: "s05".into(),
+            target_path: "D:/pool".into(),
+            command: "toolset.py launcher-action (vhdx-slot-reset)".into(),
+            cwd: "D:/toolset".into(),
+            rerun: None,
+        };
+        let (run_id, rel_path) = write_oneshot_log_in_dir(
+            &tmp, &meta, "failed", Some(1), "boom", 321, "out line", "err line",
+        ).unwrap();
+        assert_eq!(run_id, "sync-test01");
+        let content = fs::read_to_string(tmp.join(&rel_path)).unwrap();
+        assert!(content.contains("[OUT] out line"));
+        assert!(content.contains("[ERR] err line"));
+        assert!(content.contains("message:    boom"));
+        let index = load_index_unlocked(&tmp);
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[0].id, "sync-test01");
+        assert_eq!(index[0].state, "failed");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

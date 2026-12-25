@@ -2256,19 +2256,21 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
         })),
         "vhdx" => Some(json!({
             "ok": true, "kind": "engine", "id": "vhdx", "label": "管理差分 VHDX 子盘",
-            "summary": "查询工程池隐藏母盘与差分 VHDX 子盘状态，秒级重置子盘回干净母盘，或审计子盘空间占用。",
+            "summary": "查询工程池隐藏母盘与差分 VHDX 子盘状态，秒级重置子盘回干净母盘，审计子盘空间占用，以及查看 VHDX 事件审计日志。",
             "preconditions": ["目标工程池已启用 [vhdx]", "重置前子盘须无占用且无外部保护锁（可传 holder 忽略自身 agent 锁或配合 --unhold）"],
-            "http": {"method": "GET/POST", "path": "/api/pools/{poolId}/slots-admin", "bodySchema": {
+            "http": {"method": "GET/POST", "path": "/api/pools/{poolId}/slots-admin | GET /api/vhdx/events", "bodySchema": {
                 "action": "vhdx-reset|vhdx-audit",
                 "slot": "string (e.g. s05)",
                 "holder": "string? (vhdx-reset 可选，仅忽略匹配 filauncher-agent:<holder>)",
                 "blockSizeMB": "uint64? (vhdx-reset 可选)",
-                "skipFileMap": "bool? (vhdx-audit 可选，默认 true)"
+                "skipFileMap": "bool? (vhdx-audit 可选，默认 true)",
+                "eventsQuery": "limit, action, poolId, slot, baseKey, errorsOnly, q"
             }},
             "cliExamples": [
                 format!("launcher-ctl vhdx status --link {link_hint} --json"),
                 format!("launcher-ctl vhdx reset --link {link_hint} --unhold --holder agent-video --json"),
-                format!("launcher-ctl vhdx audit --link {link_hint} --json")
+                format!("launcher-ctl vhdx audit --link {link_hint} --json"),
+                "launcher-ctl vhdx events --limit 20 --json"
             ],
             "errorCodes": ["INVALID_PARAMS", "NO_MATCHING_WORKSPACE", "WORKSPACE_UNMOUNTED", "REQUEST_REJECTED"]
         })),
@@ -4642,6 +4644,12 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
             }
             drop(m); return crate::tasks::start(state,request);
         }
+    }
+    if let Some(rest)=route.strip_prefix("/api/vhdx/events") {
+        if method != "GET" { return Err("接口或方法不存在".into()); }
+        let query_str = rest.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let query = parse_query_params(query_str);
+        return crate::logs::query_vhdx_events(state, &query);
     }
     if let Some(rest)=route.strip_prefix("/api/logs") { return crate::logs::route(state,method,rest,&body); }
     if let Some(rest)=route.strip_prefix("/api/deps") { return crate::deps::route(state,method,rest,&body); }

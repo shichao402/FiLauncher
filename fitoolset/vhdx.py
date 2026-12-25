@@ -1177,6 +1177,7 @@ def create_child(
     _record_child_size(ch_rec, "create", note=note)
     m.setdefault("children", {})[name] = ch_rec
     save_manifest(store, m)
+    init_mb = _vhdx_size_mb(vhdx_path)
     out: dict[str, Any] = {
         "ok": True,
         "name": name,
@@ -1184,8 +1185,10 @@ def create_child(
         "parent": parent,
         "mount": mounted_at,
         "createMethod": method,
+        "degraded": not str(method).startswith("virtdisk:"),
         "elapsedMs": elapsed_ms,
-        "initialSizeMB": _vhdx_size_mb(vhdx_path),
+        "initialSizeMB": init_mb,
+        "sizeAfterGB": round(init_mb / 1024.0, 4) if init_mb is not None else None,
     }
     if cmake_cleanup.get("cleaned"):
         out["cmakeCacheCleanup"] = cmake_cleanup
@@ -1301,12 +1304,18 @@ def destroy_child(store: Path, name: str, force_unmount: bool = False) -> dict[s
     if not ch:
         raise VhdxError(f"Child not found: {name}", exit_code=20, code="CHILD_NOT_FOUND")
     unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
+    size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
     if os.path.exists(ch["vhdx"]):
         set_readonly(ch["vhdx"], False)
         os.unlink(ch["vhdx"])
     del m["children"][name]
     save_manifest(store, m)
-    return {"ok": True, "name": name, "destroyed": ch["vhdx"]}
+    return {
+        "ok": True,
+        "name": name,
+        "destroyed": ch["vhdx"],
+        "sizeBeforeGB": round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None,
+    }
 
 
 def update_base_meta(
@@ -1531,6 +1540,7 @@ def reset_child(
     note = ch.get("note", "")
     t0 = time.monotonic()
     unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
+    size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
     if os.path.exists(ch["vhdx"]):
         set_readonly(ch["vhdx"], False)
         os.unlink(ch["vhdx"])
@@ -1538,6 +1548,7 @@ def reset_child(
     save_manifest(store, m)
     res = create_child(store, name, mount_spec, note, block_size_mb, stale_cmake_relpaths)
     res["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 1)
+    res["sizeBeforeGB"] = round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None
     return res
 
 
@@ -1717,7 +1728,8 @@ def reconcile_mounts(store_root: Path | str | Sequence[Path | str]) -> dict[str,
     """Remount any child VHDXs recorded with a mount path that detached (e.g. after reboot)."""
     roots = _normalize_store_roots(store_root)
     if not roots:
-        return {"ok": True, "remounted": [], "errors": []}
+        return {"ok": True, "checkedCount": 0, "remounted": [], "errors": []}
+    checked_count = 0
     remounted: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for base_info in list_bases(roots):
@@ -1733,6 +1745,7 @@ def reconcile_mounts(store_root: Path | str | Sequence[Path | str]) -> dict[str,
         paths = [c["vhdx"] for c in children.values() if c.get("mount") and c.get("vhdx")]
         if not paths:
             continue
+        checked_count += len(paths)
         live = list_live_vhdx(paths)
         for cname, cmeta in children.items():
             target_mount = cmeta.get("mount")
@@ -1752,7 +1765,7 @@ def reconcile_mounts(store_root: Path | str | Sequence[Path | str]) -> dict[str,
                 remounted.append({"base": base_info["baseKey"], "child": cname, "mount": mounted_at})
             except Exception as exc:
                 errors.append({"base": base_info["baseKey"], "child": cname, "mount": target_mount, "error": str(exc)})
-    return {"ok": len(errors) == 0, "remounted": remounted, "errors": errors}
+    return {"ok": len(errors) == 0, "checkedCount": checked_count, "remounted": remounted, "errors": errors}
 
 
 def checkpoint_size(store: Path, name: str, stage: str, note: str = "") -> dict[str, Any]:

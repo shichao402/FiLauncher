@@ -238,6 +238,42 @@ pub fn start(state: &Shared, mut request: Value) -> Result<Value, String> {
             .unwrap_or("")
             .to_owned();
 
+        // 记录异步 VHDX 操作或自动创建 VHDX 子盘的审计事件
+        let vhdx_created = result.get("vhdxCreated").filter(|v| v.is_object());
+        if matches!(action, "vhdx-convert" | "vhdx-detach" | "vhdx-base-compact") || vhdx_created.is_some() {
+            let started_s = task["startedAt"].as_u64().or_else(|| task["createdAt"].as_u64());
+            let finished_s = task["finishedAt"].as_u64();
+            let dur_ms = match (started_s, finished_s) {
+                (Some(s), Some(f)) if f >= s => (f - s) * 1000,
+                _ => 0,
+            };
+            let ev_action = if vhdx_created.is_some() && !matches!(action, "vhdx-convert" | "vhdx-detach" | "vhdx-base-compact") {
+                "vhdx-create-child"
+            } else {
+                action
+            };
+            let ev = json!({
+                "source": "task",
+                "action": ev_action,
+                "parentAction": action,
+                "poolId": request["project"]["poolId"].as_str().unwrap_or(""),
+                "poolRoot": pool_root_str,
+                "slot": vhdx_created.and_then(|c| c["slot"].as_str()).or_else(|| request["slot"].as_str()).unwrap_or(""),
+                "baseKey": vhdx_created.and_then(|c| c["baseKey"].as_str()).or_else(|| request["baseKey"].as_str()).or_else(|| request["existingBaseKey"].as_str()).unwrap_or(""),
+                "child": vhdx_created.and_then(|c| c["child"].as_str()).or_else(|| request["slot"].as_str()).unwrap_or(""),
+                "vhdxPath": vhdx_created.and_then(|c| c["vhdxPath"].as_str()).unwrap_or(""),
+                "sizeAfterGB": vhdx_created.and_then(|c| c.get("sizeAfterGB")).cloned().unwrap_or(Value::Null),
+                "createMethod": vhdx_created.and_then(|c| c.get("createMethod")).cloned().unwrap_or(Value::Null),
+                "degraded": vhdx_created.and_then(|c| c.get("degraded")).cloned().unwrap_or(Value::Null),
+                "durationMs": vhdx_created.and_then(|c| c["elapsedMs"].as_f64()).map(|f| f as u64).unwrap_or(dur_ms),
+                "ok": succeeded,
+                "summary": task["message"].as_str().unwrap_or(""),
+                "error": if succeeded { Value::Null } else { json!(task["message"].as_str().unwrap_or("")) },
+                "taskId": task_id,
+            });
+            crate::logs::record_vhdx_event(&cloned, ev);
+        }
+
         // 若任务已直接带回池引擎最新 pool 视图，直接写入唯一快照（零额外进程）。
         let mut pool_updated_inline = false;
         if succeeded && !pool_root_str.is_empty() {
@@ -1175,6 +1211,13 @@ fn execute_pipeline(
                                     res["mode"].as_str().unwrap_or(""),
                                     res["mountPath"].as_str().unwrap_or(""),
                                 ));
+                                if let Some(skipped) = res["skippedFollowers"].as_array().filter(|a| !a.is_empty()) {
+                                    let desc = skipped.iter()
+                                        .map(|s| format!("{}({})", s["slotId"].as_str().unwrap_or("?"), s["reason"].as_str().unwrap_or("?")))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    session.write_note(&format!("[VHDX] 跳过跟随子盘：{desc}"));
+                                }
                             }
                             vhdx_maint = Some(res);
                         }
@@ -1749,9 +1792,33 @@ fn options_cache() -> &'static std::sync::Mutex<BTreeMap<String, (Instant, Value
     CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
+fn read_capped_text(path: &std::path::Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else { return String::new(); };
+    if bytes.len() <= max_bytes {
+        return crate::logs::decode_line(&bytes);
+    }
+    let slice = &bytes[bytes.len() - max_bytes..];
+    crate::logs::decode_line(slice)
+}
+
+fn stderr_tail_lines(stderr: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 /// 同步执行一次 Python launcher-action（不进入任务队列、不与父工具链互斥死锁），
 /// 供 `/api/projects/{id}/switch-branch`、`/sync-branch` 等同步引擎原语调用。
 pub fn run_sync_action(state: &Shared, mut request: Value, timeout_secs: u64) -> Result<Value, String> {
+    let action = request["action"].as_str().unwrap_or("").to_owned();
+    let is_vhdx = action.starts_with("vhdx-");
+    let pool_id = request["poolId"].as_str().unwrap_or("").to_owned();
+    let pool_root = request["poolRoot"].as_str().unwrap_or("").to_owned();
+    let req_slot = request["slot"].as_str().unwrap_or("").to_owned();
+    let req_base = request["baseKey"].as_str().unwrap_or("").to_owned();
+    let req_child = request["child"].as_str().unwrap_or("").to_owned();
+    let audit_source = request["auditSource"].as_str().unwrap_or("sync").to_owned();
+
     let root = std::path::PathBuf::from(request["settings"]["runtime"]["toolsetRoot"].as_str().ok_or("未配置 FiLauncher")?);
     if !root.join("toolset.py").is_file() {
         return Err("FiLauncher 目录不可用，请在设置中配置".into());
@@ -1769,9 +1836,13 @@ pub fn run_sync_action(state: &Shared, mut request: Value, timeout_secs: u64) ->
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let input = work.join("request.json");
     let output = work.join("result.json");
+    let stdout_path = work.join("stdout.log");
+    let stderr_path = work.join("stderr.log");
     let cleanup = || { let _ = fs::remove_dir_all(&work); };
     if let Err(e) = atomic_json(&input, &request) { cleanup(); return Err(e); }
 
+    let stdout_file = fs::File::create(&stdout_path).ok();
+    let stderr_file = fs::File::create(&stderr_path).ok();
     let mut command = Command::new(&runtime.python);
     command.args([
         std::ffi::OsStr::new("-X"), std::ffi::OsStr::new("utf8"),
@@ -1784,7 +1855,9 @@ pub fn run_sync_action(state: &Shared, mut request: Value, timeout_secs: u64) ->
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("FILAUNCHER_DATA_DIR", &state.home)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(stdout_file.map(Stdio::from).unwrap_or_else(Stdio::null))
+        .stderr(stderr_file.map(Stdio::from).unwrap_or_else(Stdio::null));
     if let Some(path) = runtime.path_env() { command.env("PATH", path); }
     configure_child_command(&mut command);
 
@@ -1803,22 +1876,155 @@ pub fn run_sync_action(state: &Shared, mut request: Value, timeout_secs: u64) ->
             Ok(None) => {
                 if started.elapsed() > timeout {
                     terminate(&mut process.0);
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    let stdout_text = read_capped_text(&stdout_path, 256 * 1024);
+                    let stderr_text = read_capped_text(&stderr_path, 256 * 1024);
+                    let err_msg = format!("引擎动作执行超时（超过 {timeout_secs} 秒）");
                     cleanup();
-                    return Err(format!("引擎动作执行超时（超过 {timeout_secs} 秒）"));
+                    if is_vhdx {
+                        let meta = crate::logs::StartMeta {
+                            task_id: format!("sync-{}", uuid::Uuid::new_v4().simple()),
+                            tool_id: action.clone(),
+                            tool_label: action.clone(),
+                            action: action.clone(),
+                            project_id: request["project"]["id"].as_str().unwrap_or("").to_owned(),
+                            target: if !req_slot.is_empty() { req_slot.clone() } else if !req_base.is_empty() { req_base.clone() } else { pool_id.clone() },
+                            target_path: pool_root.clone(),
+                            command: format!("toolset.py launcher-action ({action})"),
+                            cwd: root.to_string_lossy().into_owned(),
+                            rerun: None,
+                        };
+                        let log_ref = crate::logs::write_oneshot_log(state, &meta, "failed", None, &err_msg, duration_ms, &stdout_text, &stderr_text).ok();
+                        crate::logs::record_vhdx_event(state, json!({
+                            "source": audit_source,
+                            "action": action,
+                            "poolId": pool_id,
+                            "poolRoot": pool_root,
+                            "slot": req_slot,
+                            "baseKey": req_base,
+                            "child": req_child,
+                            "durationMs": duration_ms,
+                            "ok": false,
+                            "summary": err_msg,
+                            "error": err_msg,
+                            "stderrTail": stderr_tail_lines(&stderr_text, 20),
+                            "logId": log_ref.as_ref().map(|(id, _)| id.clone()),
+                            "logRelPath": log_ref.as_ref().map(|(_, p)| p.clone()),
+                        }));
+                    }
+                    return Err(err_msg);
                 }
                 thread::sleep(Duration::from_millis(80));
             }
             Err(e) => { cleanup(); return Err(e.to_string()); }
         }
     };
+    let duration_ms = started.elapsed().as_millis() as u64;
     let raw = fs::read(&output);
+    let stdout_text = read_capped_text(&stdout_path, 256 * 1024);
+    let stderr_text = read_capped_text(&stderr_path, 256 * 1024);
+    let stderr_tail = stderr_tail_lines(&stderr_text, 20);
     cleanup();
-    let value: Value = serde_json::from_slice(&raw.map_err(|_| format!("引擎动作未返回结果，exit={status}"))?)
-        .map_err(|e| e.to_string())?;
-    if !status.success() || value["ok"] != true {
-        return Err(value["detail"].as_str().or_else(|| value["summary"].as_str()).unwrap_or("引擎动作执行失败").into());
+
+    let parsed: Result<Value, String> = match raw {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(_) => {
+            let mut msg = format!("引擎动作未返回结果，exit={status}");
+            if !stderr_tail.is_empty() {
+                msg.push_str(&format!("\n{stderr_tail}"));
+            }
+            Err(msg)
+        }
+    };
+
+    let (ok, value_opt, err_opt) = match parsed {
+        Ok(val) => {
+            if !status.success() || val["ok"] != true {
+                let err_msg = val["detail"].as_str().or_else(|| val["summary"].as_str()).unwrap_or("引擎动作执行失败").to_owned();
+                (false, Some(val), Some(err_msg))
+            } else {
+                (true, Some(val), None)
+            }
+        }
+        Err(e) => (false, None, Some(e)),
+    };
+
+    if is_vhdx && !(action == "vhdx-base-list" && ok) {
+        let res_obj = value_opt.as_ref().map(|v| &v["result"]);
+        let remounted_len = res_obj.and_then(|r| r["remounted"].as_array()).map(|a| a.len()).unwrap_or(0);
+        let errors_len = res_obj.and_then(|r| r["errors"].as_array()).map(|a| a.len()).unwrap_or(0);
+        let need_oneshot = !ok
+            || (action == "vhdx-reconcile-mounts" && (remounted_len > 0 || errors_len > 0 || !stderr_tail.is_empty()))
+            || matches!(action.as_str(), "vhdx-slot-reset" | "vhdx-base-delete" | "vhdx-child-destroy" | "vhdx-base-meta");
+        let summary_text = err_opt.clone()
+            .or_else(|| value_opt.as_ref().and_then(|v| v["summary"].as_str().or_else(|| v["result"]["summary"].as_str()).map(str::to_owned)))
+            .unwrap_or_else(|| if ok { "完成".into() } else { "失败".into() });
+        let slot_val = res_obj.and_then(|r| r["slot"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&req_slot).to_owned();
+        let base_val = res_obj.and_then(|r| r["baseKey"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&req_base).to_owned();
+        let child_val = res_obj.and_then(|r| r["child"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&req_child).to_owned();
+        let log_ref = if need_oneshot {
+            let meta = crate::logs::StartMeta {
+                task_id: format!("sync-{}", uuid::Uuid::new_v4().simple()),
+                tool_id: action.clone(),
+                tool_label: action.clone(),
+                action: action.clone(),
+                project_id: request["project"]["id"].as_str().unwrap_or("").to_owned(),
+                target: if !slot_val.is_empty() { slot_val.clone() } else if !base_val.is_empty() { base_val.clone() } else { pool_id.clone() },
+                target_path: pool_root.clone(),
+                command: format!("toolset.py launcher-action ({action})"),
+                cwd: root.to_string_lossy().into_owned(),
+                rerun: None,
+            };
+            crate::logs::write_oneshot_log(
+                state,
+                &meta,
+                if ok { "succeeded" } else { "failed" },
+                status.code(),
+                &summary_text,
+                duration_ms,
+                &stdout_text,
+                &stderr_text,
+            ).ok()
+        } else {
+            None
+        };
+        let mut ev = json!({
+            "source": audit_source,
+            "action": action,
+            "poolId": pool_id,
+            "poolRoot": pool_root,
+            "slot": slot_val,
+            "baseKey": base_val,
+            "child": child_val,
+            "vhdxPath": res_obj.and_then(|r| r["vhdxPath"].as_str()).unwrap_or(""),
+            "sizeBeforeGB": res_obj.and_then(|r| r.get("sizeBeforeGB")).cloned().unwrap_or(Value::Null),
+            "sizeAfterGB": res_obj.and_then(|r| r.get("sizeAfterGB")).cloned().unwrap_or(Value::Null),
+            "createMethod": res_obj.and_then(|r| r.get("createMethod")).cloned().unwrap_or(Value::Null),
+            "degraded": res_obj.and_then(|r| r.get("degraded")).cloned().unwrap_or(Value::Null),
+            "durationMs": duration_ms,
+            "ok": ok,
+            "summary": summary_text,
+            "error": err_opt.clone(),
+            "stderrTail": if stderr_tail.is_empty() { Value::Null } else { json!(stderr_tail) },
+            "logId": log_ref.as_ref().map(|(id, _)| id.clone()),
+            "logRelPath": log_ref.as_ref().map(|(_, p)| p.clone()),
+        });
+        if action == "vhdx-reconcile-mounts" {
+            ev["detail"] = json!({
+                "checkedCount": res_obj.and_then(|r| r["checkedCount"].as_u64()).unwrap_or(0),
+                "remounted": res_obj.and_then(|r| r.get("remounted")).cloned().unwrap_or(json!([])),
+                "errors": res_obj.and_then(|r| r.get("errors")).cloned().unwrap_or(json!([])),
+            });
+        } else if matches!(action.as_str(), "vhdx-base-maintain-begin" | "vhdx-base-maintain-end") {
+            ev["detail"] = res_obj.cloned().unwrap_or(Value::Null);
+        }
+        crate::logs::record_vhdx_event(state, ev);
     }
-    Ok(value["result"].clone())
+
+    if !ok {
+        return Err(err_opt.unwrap_or_else(|| "引擎动作执行失败".into()));
+    }
+    Ok(value_opt.unwrap()["result"].clone())
 }
 
 /// 同步执行只读短时 launcher-action（不进入任务队列、不写 tasks.json、不影响并发限额），供动态参数候选拉取使用。

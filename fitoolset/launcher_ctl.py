@@ -1930,6 +1930,71 @@ def _cmd_vhdx_audit(client: LauncherClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_vhdx_events(client: LauncherClient, args: argparse.Namespace) -> int:
+    pool_id = args.pool or ""
+    slot_id = args.slot or ""
+    if args.link or args.id:
+        resolved_pool, resolved_slot, _project_id, _ws = _resolve_vhdx_target(
+            client,
+            pool_id=pool_id,
+            slot_id=slot_id,
+            project_id=args.id,
+            link_name=args.link,
+            require_slot=False,
+        )
+        pool_id = pool_id or resolved_pool
+        slot_id = slot_id or resolved_slot
+    params: dict[str, str] = {"limit": str(max(1, min(500, int(args.limit))))}
+    if args.action:
+        params["action"] = str(args.action)
+    if pool_id:
+        params["poolId"] = str(pool_id)
+    if slot_id:
+        params["slot"] = str(slot_id)
+    if args.base:
+        params["baseKey"] = str(args.base)
+    if args.errors_only:
+        params["errorsOnly"] = "true"
+    if args.q:
+        params["q"] = str(args.q)
+    qs = urllib.parse.urlencode(params)
+    data = client.request("GET", f"/api/vhdx/events?{qs}", timeout=30.0)
+    items = data.get("items") if isinstance(data, dict) and isinstance(data.get("items"), list) else []
+    if args.as_json:
+        _print_json({
+            "ok": True,
+            "action": "events",
+            **(data if isinstance(data, dict) else {"items": items}),
+        })
+        return EXIT_OK
+    if not items:
+        print("暂无匹配的 VHDX 审计事件。")
+        return EXIT_OK
+    print(f"{'TIME':<23} | {'ACTION':<24} | {'TARGET':<12} | {'OK':<4} | {'SIZE':<14} | {'MS':<7} | SUMMARY")
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ts = str(it.get("ts") or "")[:23]
+        act = str(it.get("action") or "")[:24]
+        target = str(it.get("slot") or it.get("baseKey") or it.get("poolId") or "-")[:12]
+        ok_s = "OK" if it.get("ok") else "FAIL"
+        sb = it.get("sizeBeforeGB")
+        sa = it.get("sizeAfterGB")
+        if sb is not None and sa is not None:
+            size_s = f"{sb}->{sa}G"
+        elif sb is not None:
+            size_s = f"{sb}G"
+        elif sa is not None:
+            size_s = f"{sa}G"
+        else:
+            size_s = "-"
+        ms = it.get("durationMs")
+        ms_s = str(ms) if ms is not None else "-"
+        summary = str(it.get("summary") or it.get("error") or "").replace("\r", " ").replace("\n", " ")
+        print(f"{ts:<23} | {act:<24} | {target:<12} | {ok_s:<4} | {size_s:<14} | {ms_s:<7} | {summary}")
+    return EXIT_OK
+
+
 def _cmd_tool_source_status(client: LauncherClient, args: argparse.Namespace) -> int:
     data = client.request("GET", "/api/tool-source", timeout=30.0)
     if args.as_json:
@@ -2226,6 +2291,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_vhdx_audit.add_argument("--file-map", dest="file_map", action="store_true", help="包含物理块文件归因映射（较慢）")
     p_vhdx_audit.add_argument("--timeout", type=float, default=180.0, help="HTTP 超时秒数（默认 180）")
     p_vhdx_audit.set_defaults(handler=_cmd_vhdx_audit)
+
+    p_vhdx_events = vhdx_sub.add_parser("events", help="查看 VHDX 审计事件日志")
+    _add_common_options(p_vhdx_events, is_subparser=True)
+    p_vhdx_events.add_argument("--limit", type=int, default=50, help="返回条数上限（默认 50，最大 500）")
+    p_vhdx_events.add_argument("--action", default="", help="按动作过滤（逗号分隔，如 vhdx-slot-reset,vhdx-reconcile-mounts）")
+    p_vhdx_events.add_argument("--pool", default="", help="按工程池 ID 过滤")
+    p_vhdx_events.add_argument("--slot", default="", help="按槽位 ID 过滤")
+    p_vhdx_events.add_argument("--base", default="", help="按母盘 key 过滤")
+    p_vhdx_events.add_argument("--link", default="", help="目标稳定入口名（自动解析 pool/slot）")
+    p_vhdx_events.add_argument("--id", default="", help="目标工程卡片 UUID（自动解析 pool/slot）")
+    p_vhdx_events.add_argument("--errors-only", dest="errors_only", action="store_true", help="仅显示失败事件")
+    p_vhdx_events.add_argument("--q", default="", help="关键词模糊过滤")
+    p_vhdx_events.set_defaults(handler=_cmd_vhdx_events)
 
     # tool-source
     p_ts = sub.add_parser("tool-source", help="查询或同步外部工具源 git 仓库")

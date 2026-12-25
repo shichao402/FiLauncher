@@ -712,6 +712,58 @@ Set-Partition -InputObject $part -NewDriveLetter {vhdx.ps_quote(letter)} | Out-N
                 launcher.vhdx_slot_reset(ctx, {}, {"poolRoot": str(pool_root), "slot": "s05", "ignoreHoldId": "filauncher-pin:story1"})
             self.assertEqual(cm.exception.exit_code, 21)
 
+    def test_vhdx_reconcile_mounts_returns_checked_count(self) -> None:
+        pool_root = self.tmp / "pool_rec"
+        store_root = self.tmp / "vhdx_rec"
+        pool_root.mkdir(parents=True)
+        store_root.mkdir(parents=True)
+        (pool_root / "pool.toml").write_text(f'[vhdx]\nstoreRoot = "{store_root.as_posix()}"\n', encoding="utf-8")
+        ctx = mock.MagicMock()
+        with mock.patch.object(vhdx, "reconcile_mounts", return_value={"ok": True, "checkedCount": 3, "remounted": [], "errors": []}):
+            res = launcher.vhdx_reconcile_mounts(ctx, {"pools": [{"root": str(pool_root)}]})
+        self.assertEqual(res["checkedCount"], 3)
+        self.assertIn("检查 3 个子盘", res["summary"])
+
+    def test_vhdx_base_maintain_begin_reports_skipped_followers(self) -> None:
+        pool_root = self.tmp / "pool_skip"
+        store_root = self.tmp / "vhdx_skip"
+        base_store = store_root / "b01"
+        base_store.mkdir(parents=True)
+        (base_store / "base.vhdx").write_bytes(b"0")
+        vhdx.save_manifest(base_store, {
+            "version": 1, "branch": "trunk",
+            "base": str(base_store / "base.vhdx"), "dailyChain": [],
+            "head": str(base_store / "base.vhdx"), "children": {},
+        })
+        pool_root.mkdir(parents=True)
+        (pool_root / "pool.toml").write_text(f'[vhdx]\nstoreRoot = "{store_root.as_posix()}"\n', encoding="utf-8")
+        fake_view = {
+            "slots": [
+                {
+                    "id": "s01", "branch": "trunk", "path": str(self.tmp / "s01"),
+                    "phase": "ready", "state": "idle", "holds": [], "lease": None,
+                    "vhdx": {"base": "b01", "child": "s01", "blockSizeMB": 1},
+                },
+                {
+                    "id": "s02", "branch": "Rel_Other", "path": str(self.tmp / "s02"),
+                    "phase": "ready", "state": "idle", "holds": [], "lease": None,
+                    "vhdx": {"base": "b01", "child": "s02", "blockSizeMB": 1},
+                },
+            ]
+        }
+        ctx = mock.MagicMock()
+        with (
+            mock.patch.object(launcher, "pool_status", return_value=fake_view),
+            mock.patch.object(launcher, "_slot_is_ephemeral_clean", return_value=False),
+            mock.patch.object(vhdx, "daily_begin", return_value={"mode": "daily", "mount": str(self.tmp / "m")}),
+        ):
+            res = launcher.vhdx_base_maintain_begin(ctx, {}, {"poolRoot": str(pool_root), "branch": "trunk", "occupiedSlotIds": []})
+        self.assertEqual(res["skippedFollowers"], [
+            {"slotId": "s01", "branch": "trunk", "reason": "occupied_or_dirty"},
+            {"slotId": "s02", "branch": "Rel_Other", "reason": "different_branch"},
+        ])
+        self.assertIn("跳过 2 个", res["summary"])
+
     def test_1mb_child_creation_on_4mb_parent_windows(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows only")
