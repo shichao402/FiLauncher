@@ -1342,6 +1342,7 @@ pub struct SlotInfo {
     pub path: String,
     pub link: String,
     pub lease: Option<Value>,
+    pub vhdx: Option<Value>,
     pub holds: Vec<String>,
     pub hold_details: Vec<SlotHold>,
 }
@@ -1369,6 +1370,7 @@ pub fn parse_slots_value(pool: &Value) -> Result<Vec<SlotInfo>, String> {
             .collect();
         let holds = hold_details.iter().map(|h| h.id.clone()).collect();
         let lease = if s["lease"].is_object() { Some(s["lease"].clone()) } else { None };
+        let vhdx = if s["vhdx"].is_object() { Some(s["vhdx"].clone()) } else { None };
         SlotInfo {
             id: text(&s["id"]),
             branch: text(&s["branch"]),
@@ -1382,6 +1384,7 @@ pub fn parse_slots_value(pool: &Value) -> Result<Vec<SlotInfo>, String> {
             path: text(&s["path"]),
             link: text(&s["link"]),
             lease,
+            vhdx,
             holds,
             hold_details,
         }

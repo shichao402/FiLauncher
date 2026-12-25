@@ -1588,6 +1588,9 @@ pub fn derive_pool_inspection_with(project: &Value, pool_views: &PoolViews, dirt
             out.insert("expectedLinkName".into(), json!(expected_link));
         }
     }
+    if let Some(ref v) = slot.vhdx {
+        out.insert("vhdx".into(), v.clone());
+    }
     if let Some(rev) = slot.revision { out.insert("revision".into(), json!(rev)); }
     if let Some(dirty) = dirty_cache.get(&(key, slot.id.clone(), slot.branch.clone())) {
         out.insert("dirty".into(), match dirty { Some(b) => json!(b), None => Value::Null });
@@ -2082,6 +2085,7 @@ fn engine_catalog_specs() -> Vec<Value> {
         json!({"id":"unhold","kind":"engine","label":"解除 Agent 保护锁","category":"engine","summary":"幂等释放指定 filauncher-agent:* 保护锁，不影响 GUI 会话或固定独占锁"}),
         json!({"id":"claim","kind":"engine","label":"占位认领席位","category":"engine","summary":"为工作区登记通用占位描述（summary/detail/ref/owner/tone），支持防重占与 VCS 脏检查"}),
         json!({"id":"unclaim","kind":"engine","label":"释放席位占位","category":"engine","summary":"清除工作区当前占位描述（默认检查 VCS 干净，幂等释放）"}),
+        json!({"id":"vhdx","kind":"engine","label":"管理差分 VHDX 子盘","category":"engine","summary":"查询池内 VHDX 母盘/子盘状态、秒级重置子盘回干净母盘、或审计子盘空间占用"}),
         json!({"id":"exec","kind":"engine","label":"作用域执行命令","category":"engine","summary":"CLI 包装：resolve → hold(PID+TTL) → 注入路径/版本环境变量执行命令 → finally unhold"}),
         json!({"id":"catalog","kind":"engine","label":"简要能力目录（L1）","category":"engine","summary":"列出引擎原语与允许外部调用的工具简要摘要，支持 ?q= 关键词筛选"}),
         json!({"id":"describe","kind":"engine","label":"详细用法说明（L2）","category":"engine","summary":"查看单个引擎原语或工具的完整参数 Schema、前置条件、示例与错误码"}),
@@ -2248,6 +2252,24 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
             "cliExamples": [format!("launcher-ctl seat release --link {link_hint} --json")],
             "errorCodes": ["INVALID_PARAMS", "PROJECT_NOT_FOUND", "WORKSPACE_DIRTY"]
         })),
+        "vhdx" => Some(json!({
+            "ok": true, "kind": "engine", "id": "vhdx", "label": "管理差分 VHDX 子盘",
+            "summary": "查询工程池隐藏母盘与差分 VHDX 子盘状态，秒级重置子盘回干净母盘，或审计子盘空间占用。",
+            "preconditions": ["目标工程池已启用 [vhdx]", "重置前子盘须无占用且无外部保护锁（可传 holder 忽略自身 agent 锁或配合 --unhold）"],
+            "http": {"method": "GET/POST", "path": "/api/pools/{poolId}/slots-admin", "bodySchema": {
+                "action": "vhdx-reset|vhdx-audit",
+                "slot": "string (e.g. s05)",
+                "holder": "string? (vhdx-reset 可选，仅忽略匹配 filauncher-agent:<holder>)",
+                "blockSizeMB": "uint64? (vhdx-reset 可选)",
+                "skipFileMap": "bool? (vhdx-audit 可选，默认 true)"
+            }},
+            "cliExamples": [
+                format!("launcher-ctl vhdx status --link {link_hint} --json"),
+                format!("launcher-ctl vhdx reset --link {link_hint} --unhold --holder agent-video --json"),
+                format!("launcher-ctl vhdx audit --link {link_hint} --json")
+            ],
+            "errorCodes": ["INVALID_PARAMS", "NO_MATCHING_WORKSPACE", "WORKSPACE_UNMOUNTED", "REQUEST_REJECTED"]
+        })),
         "exec" => Some(json!({
             "ok": true, "kind": "engine", "id": "exec", "label": "作用域执行命令",
             "summary": "单进程作用域包装：resolve → hold(ownerPid=自身 + ttl) → 注入 FI_* 环境变量跑命令 → finally unhold。",
@@ -2375,6 +2397,7 @@ fn build_workspace_view(settings: &Value, card: &Value) -> Value {
     let claimable = card["claimable"] == true;
     let claim = normalize_claim_value(card.get("claim"));
     let claimed = claim.is_object();
+    let vhdx = card["inspection"].get("vhdx").filter(|v| v.is_object()).cloned().unwrap_or(Value::Null);
     json!({
         "projectId": card["id"].as_str().unwrap_or(""),
         "name": card["name"].as_str().unwrap_or(""),
@@ -2392,6 +2415,7 @@ fn build_workspace_view(settings: &Value, card: &Value) -> Value {
         "dirty": dirty,
         "svnUrl": card["inspection"]["svnUrl"].as_str().unwrap_or(""),
         "slotId": card["inspection"]["slotId"].as_str().unwrap_or(""),
+        "vhdx": vhdx.clone(),
         "subRepos": sub_repos,
         "occupied": occupied,
         "claimable": claimable,
@@ -2405,6 +2429,7 @@ fn build_workspace_view(settings: &Value, card: &Value) -> Value {
             "occupied": occupied,
             "claimed": claimed,
             "agentHeld": !agent_holds.is_empty(),
+            "isVhdx": vhdx.is_object(),
         },
         "tools": tools,
     })
@@ -5173,7 +5198,7 @@ mod tests {
             url: "http://svn/branches/RelPub_S2_20261106/".into(), revision: Some(880100),
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: "E:/Slots/s03".into(), link: "D:/Pool/work/RelPub_S2_20261106".into(),
-            lease: None, holds: vec![], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec![], hold_details: vec![],
         };
         crate::occupancy::apply_single_pool_slots(&mut m, "D:/Pool", Ok(vec![slot_a]));
         m.dirty_cache.insert((root_key("D:/Pool"), "s03".into(), "RelPub_S2_20261106".into()), Some(true));
@@ -5192,7 +5217,7 @@ mod tests {
             url: "http://svn/branches/AppDev_HotFix_20261130".into(), revision: Some(880200),
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: "E:/Slots/s03".into(), link: "D:/Pool/work/AppDev_HotFix_20261130".into(),
-            lease: None, holds: vec![], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec![], hold_details: vec![],
         };
         crate::occupancy::apply_single_pool_slots(&mut m, "D:/Pool", Ok(vec![slot_b]));
         assert!(m.dirty_cache.is_empty(), "换分支后旧 dirty 观测自动淘汰");
@@ -5215,7 +5240,7 @@ mod tests {
             url: "http://svn/trunk".into(), revision: None,
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: wc.clone(), link: wc.clone(),
-            lease: None, holds: vec![], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec![], hold_details: vec![],
         };
         let mut views = PoolViews::new();
         views.insert(root_key(&base.to_string_lossy()), Ok(vec![slot]));
@@ -5293,14 +5318,14 @@ mod tests {
             url: "http://svn/trunk".into(), revision: Some(100),
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: "E:/Slots/s01".into(), link: "D:/Pool/work/trunk".into(),
-            lease: None, holds: vec![], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec![], hold_details: vec![],
         };
         let slot_feat = crate::occupancy::SlotInfo {
             id: "s02".into(), branch: "trunk".into(), copy: "c1a2b3c4".into(), link_name: "Feature2".into(),
             url: "http://svn/trunk".into(), revision: Some(101),
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: "E:/Slots/s02".into(), link: "D:/Pool/work/Feature2".into(),
-            lease: None, holds: vec!["filauncher-pin:copy-legacy-1".into()], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec!["filauncher-pin:copy-legacy-1".into()], hold_details: vec![],
         };
         let mut views = PoolViews::new();
         views.insert(root_key("D:/Pool"), Ok(vec![slot_main, slot_feat]));
@@ -5365,7 +5390,7 @@ mod tests {
             url: "http://svn/trunk".into(), revision: Some(200),
             state: "idle".into(), phase: "ready".into(), target: String::new(),
             path: "G:/Slots/s05".into(), link: "D:/Pool/branch/trunk".into(),
-            lease: None, holds: vec![], hold_details: vec![],
+            lease: None, vhdx: None, holds: vec![], hold_details: vec![],
         };
         let mut views = PoolViews::new();
         views.insert(root_key("D:/Pool"), Ok(vec![slot_drifted]));
@@ -5583,7 +5608,7 @@ mod tests {
                 url: "http://svn/trunk".into(), revision: Some(867900),
                 state: "held".into(), phase: "ready".into(), target: String::new(),
                 path: "G:/Slots/s01".into(), link: "D:/PoolFull/work/trunk-busy".into(),
-                lease: None, holds: vec!["filauncher-agent:other-agent".into()],
+                lease: None, vhdx: None, holds: vec!["filauncher-agent:other-agent".into()],
                 hold_details: vec![crate::occupancy::SlotHold {
                     id: "filauncher-agent:other-agent".into(), at: "2026-01-01".into(),
                     path: "G:/Slots/s01".into(), label: "Other".into(),
@@ -5595,14 +5620,14 @@ mod tests {
                 url: "http://svn/trunk".into(), revision: Some(867910),
                 state: "idle".into(), phase: "ready".into(), target: String::new(),
                 path: "G:/Slots/s02".into(), link: "D:/PoolFull/work/trunk".into(),
-                lease: None, holds: vec![], hold_details: vec![],
+                lease: None, vhdx: None, holds: vec![], hold_details: vec![],
             },
             crate::occupancy::SlotInfo {
                 id: "s03".into(), branch: "trunk".into(), copy: "cp3".into(), link_name: "trunk-verify".into(),
                 url: "http://svn/trunk".into(), revision: Some(867933),
                 state: "idle".into(), phase: "ready".into(), target: String::new(),
                 path: "G:/Slots/s03".into(), link: "D:/PoolFull/work/trunk-verify".into(),
-                lease: None, holds: vec!["filauncher-pin:c-idle-custom".into()],
+                lease: None, vhdx: None, holds: vec!["filauncher-pin:c-idle-custom".into()],
                 hold_details: vec![crate::occupancy::SlotHold {
                     id: "filauncher-pin:c-idle-custom".into(), at: "2026-01-01".into(),
                     path: "G:/Slots/s03".into(), label: "固定独占".into(),
@@ -5616,7 +5641,7 @@ mod tests {
                 url: "http://svn/branches/App_Dev".into(), revision: Some(900001),
                 state: "idle".into(), phase: "ready".into(), target: String::new(),
                 path: "G:/Lite/s09".into(), link: "D:/PoolLite/work/dev-task".into(),
-                lease: None, holds: vec![], hold_details: vec![],
+                lease: None, vhdx: None, holds: vec![], hold_details: vec![],
             },
         ]));
         m.dirty_cache.insert((root_key("D:/PoolFull"), "s03".into(), "trunk".into()), Some(false));
@@ -5811,6 +5836,64 @@ A       F:\\slots\\s03\\AppCore\\Bar.h\n";
         let rel2 = dispatch(&state, "DELETE", "/api/projects/seat-1/claim", json!({"checkDirty": false}), "api").unwrap();
         assert_eq!(rel2["wasClaimed"], json!(false));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test] fn vhdx_metadata_flows_from_slot_to_inspection_workspace_and_catalog() {
+        let pool_json = json!({
+            "slots": [{
+                "id": "s05",
+                "branch": "trunk",
+                "phase": "ready",
+                "path": "G:\\workspace\\Full-Slots\\s05",
+                "link": "D:\\workspace\\Full\\work\\trunk-verify",
+                "linkName": "trunk-verify",
+                "url": "http://svn.example.com/proj/trunk",
+                "revision": 12345,
+                "vhdx": {
+                    "base": "b01",
+                    "child": "s05",
+                    "vhdxPath": "G:\\workspace\\Full-VHDX\\b01\\verify-s05.vhdx",
+                    "blockSizeMB": 1
+                },
+                "holds": []
+            }]
+        });
+        let parsed = crate::occupancy::parse_slots_value(&pool_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].vhdx.as_ref().unwrap()["base"], json!("b01"));
+
+        let mut views = PoolViews::new();
+        views.insert(root_key("D:/workspace/Full"), Ok(parsed));
+        let card = json!({
+            "id": "full-1",
+            "name": "Trunk验收",
+            "origin": "pool",
+            "poolId": "full",
+            "poolRoot": "D:/workspace/Full",
+            "branch": "trunk",
+            "linkName": "trunk-verify",
+        });
+        let insp = derive_pool_inspection_with(&card, &views, &DirtyCache::new(), false);
+        assert_eq!(insp["vhdx"]["base"], json!("b01"));
+        assert_eq!(insp["vhdx"]["child"], json!("s05"));
+        assert_eq!(insp["vhdx"]["blockSizeMB"], json!(1));
+
+        let mut hydrated = card.clone();
+        hydrated["inspection"] = insp;
+        let ws = build_workspace_view(&json!({"apps": []}), &hydrated);
+        assert_eq!(ws["vhdx"]["vhdxPath"], json!("G:\\workspace\\Full-VHDX\\b01\\verify-s05.vhdx"));
+        assert_eq!(ws["readiness"]["isVhdx"], json!(true));
+
+        let dir = std::env::temp_dir().join(format!("filauncher-vhdx-test-{}", uuid::Uuid::new_v4().simple()));
+        let host = Arc::new(crate::host::HeadlessHost::new());
+        let state = initialize(dir.clone(), host, dir.clone()).unwrap();
+        let m = state.model.lock().unwrap();
+        let cat = build_agent_catalog(&m, None, None, Some("engine")).unwrap();
+        let ids: Vec<&str> = cat["items"].as_array().unwrap().iter().filter_map(|i| i["id"].as_str()).collect();
+        assert!(ids.contains(&"vhdx"));
+        assert_eq!(build_agent_describe(&m, "vhdx", None).unwrap()["id"], json!("vhdx"));
+        drop(m);
         let _ = fs::remove_dir_all(&dir);
     }
 }

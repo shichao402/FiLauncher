@@ -436,6 +436,12 @@ pub fn dispatch(state: &Shared, method: &str, id: &str, body: Value) -> Result<V
                         if let Some(bs) = body.get("blockSizeMB").and_then(|v| v.as_u64()) {
                             ex["blockSizeMB"] = json!(bs);
                         }
+                        if let Some(holder) = body.get("holder").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            if !crate::domain::valid_agent_holder(holder) {
+                                return Err("[INVALID_PARAMS] holder 不合法".into());
+                            }
+                            ex["ignoreHoldId"] = json!(format!("{}{holder}", crate::domain::AGENT_HOLD_PREFIX));
+                        }
                         ("vhdx-slot-reset", ex)
                     }
                     "vhdx-audit" => {

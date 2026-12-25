@@ -685,7 +685,12 @@ def vhdx_slot_reset(ctx: ToolContext, settings: dict, request: dict) -> dict:
     slot = next((s for s in view.get("slots") or [] if s.get("id") == slot_id), None)
     if not slot:
         raise ToolError(f"槽位 {slot_id} 不存在", exit_code=20)
-    if hold_ids(slot) or lease_active(slot.get("lease")) or slot.get("state") in ("switching", "retiring", "interrupted"):
+    ignore_hold_id = str(request.get("ignoreHoldId") or "").strip()
+    blocking_holds = [
+        h for h in hold_ids(slot)
+        if not (ignore_hold_id.startswith("filauncher-agent:") and h == ignore_hold_id)
+    ]
+    if blocking_holds or lease_active(slot.get("lease")) or slot.get("state") in ("switching", "retiring", "interrupted"):
         raise ToolError(f"槽位 {slot_id} 当前被占用或受保护，无法重置子盘", exit_code=21)
     vmeta = slot.get("vhdx")
     if not isinstance(vmeta, dict):
@@ -1631,6 +1636,7 @@ def inspect_pool_slot(ctx: ToolContext, project: dict, slot: dict | None, *, sca
             **({"dirty": status_dirty(ctx, physical)} if scan_dirty else {}),
             "svnUrl": str(slot.get("url") or "").rstrip("/"), "slotId": slot.get("id"),
             "linkName": slot.get("linkName"),
+            **({"vhdx": slot["vhdx"]} if isinstance(slot.get("vhdx"), dict) else {}),
         }
     except (ToolError, OSError, KeyError, ValueError) as exc:
         return {"state": "blocked", "reason": str(exc)}

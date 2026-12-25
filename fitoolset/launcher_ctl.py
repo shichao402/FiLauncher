@@ -660,6 +660,12 @@ def _format_workspace_human(ws: dict[str, Any], hold: dict[str, Any] | None = No
         f"occupied:               {ws.get('occupied', False)}",
         f"claimable:              {ws.get('claimable', False)}",
     ]
+    vhdx_meta = ws.get("vhdx")
+    if isinstance(vhdx_meta, dict) and vhdx_meta:
+        lines.append(
+            f"VHDX:                   {vhdx_meta.get('base', '')}/{vhdx_meta.get('child', '')} "
+            f"({vhdx_meta.get('blockSizeMB', '')}MB) -> {vhdx_meta.get('vhdxPath', '')}"
+        )
     claim = ws.get("claim")
     if isinstance(claim, dict) and claim.get("summary"):
         owner_suffix = f" ({claim['owner']})" if claim.get("owner") else ""
@@ -1717,6 +1723,209 @@ def _cmd_seat_config(client: LauncherClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_vhdx_target(
+    client: LauncherClient,
+    *,
+    pool_id: str,
+    slot_id: str,
+    project_id: str,
+    link_name: str,
+    require_slot: bool = True,
+) -> tuple[str, str, str, dict[str, Any] | None]:
+    p_id = (pool_id or "").strip()
+    s_id = (slot_id or "").strip()
+    proj_id = (project_id or "").strip()
+    link = (link_name or "").strip()
+
+    if link or proj_id:
+        payload: dict[str, Any] = {"allowUnmounted": False}
+        if proj_id:
+            payload["id"] = proj_id
+        else:
+            payload["linkName"] = link
+        resolved = client.request("POST", "/api/projects/resolve", payload)
+        ws = resolved.get("workspace") if isinstance(resolved, dict) and isinstance(resolved.get("workspace"), dict) else {}
+        if str(ws.get("origin") or "") != "pool" or not str(ws.get("poolId") or "").strip():
+            raise CtlError("目标工程不是池化工程，无 VHDX 子盘", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+        res_pool = str(ws.get("poolId") or "").strip()
+        res_slot = str(ws.get("slotId") or "").strip()
+        res_proj = str(ws.get("projectId") or proj_id).strip()
+        if p_id and p_id != res_pool:
+            raise CtlError(f"--pool {p_id} 与解析结果 {res_pool} 冲突", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+        if s_id and res_slot and s_id != res_slot:
+            raise CtlError(f"--slot {s_id} 与解析结果 {res_slot} 冲突", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+        final_slot = res_slot or s_id
+        if require_slot and not final_slot:
+            raise CtlError("目标工程尚未挂槽，无法定位 VHDX 子盘", error_code="WORKSPACE_UNMOUNTED", exit_code=EXIT_UNMOUNTED)
+        return res_pool, final_slot, res_proj, ws
+
+    if not p_id:
+        raise CtlError("请指定 --link / --id，或指定 --pool（配合 --slot）", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+    if require_slot and not s_id:
+        raise CtlError("使用 --pool 时必须同时指定 --slot", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+    return p_id, s_id, "", None
+
+
+def _cmd_vhdx_status(client: LauncherClient, args: argparse.Namespace) -> int:
+    pool_id, slot_id, _proj_id, _ws = _resolve_vhdx_target(
+        client,
+        pool_id=args.pool,
+        slot_id=args.slot,
+        project_id=args.id,
+        link_name=args.link,
+        require_slot=False,
+    )
+    data = client.request("GET", f"/api/pools/{urllib.parse.quote(pool_id, safe='')}/slots-admin", timeout=30.0)
+    slots = data.get("slots") if isinstance(data, dict) and isinstance(data.get("slots"), list) else []
+    target_slot = next((s for s in slots if isinstance(s, dict) and str(s.get("id") or "") == slot_id), None) if slot_id else None
+    vhdx_view = data.get("vhdx") if isinstance(data, dict) else None
+    if args.as_json:
+        _print_json({
+            "ok": True,
+            "poolId": pool_id,
+            "slotId": slot_id or None,
+            "slot": target_slot,
+            "slots": slots,
+            "vhdx": vhdx_view,
+        })
+    else:
+        print(f"Pool: {pool_id}")
+        bases = vhdx_view.get("bases") if isinstance(vhdx_view, dict) and isinstance(vhdx_view.get("bases"), list) else []
+        if bases:
+            base_rows = [
+                [
+                    str(b.get("baseKey") or ""),
+                    str(b.get("branch") or ""),
+                    str(b.get("chainDepth") if b.get("chainDepth") is not None else 0),
+                    str(b.get("childrenCount") if b.get("childrenCount") is not None else 0),
+                    str(b.get("label") or ""),
+                ]
+                for b in bases
+                if isinstance(b, dict)
+            ]
+            print("母盘:")
+            print(_format_table(["BASE", "BRANCH", "DEPTH", "CHILDREN", "LABEL"], base_rows))
+        slot_rows: list[list[str]] = []
+        for s in slots:
+            if not isinstance(s, dict):
+                continue
+            if slot_id and str(s.get("id") or "") != slot_id:
+                continue
+            vm = s.get("vhdx") if isinstance(s.get("vhdx"), dict) else {}
+            slot_rows.append([
+                str(s.get("id") or ""),
+                str(s.get("branch") or ""),
+                str(s.get("state") or s.get("phase") or ""),
+                f"{vm.get('base', '-')}/{vm.get('child', '-')}" if vm else "-",
+                f"{vm.get('blockSizeMB', '')}MB" if vm else "-",
+                str(s.get("path") or ""),
+            ])
+        print("槽位:")
+        print(_format_table(["SLOT", "BRANCH", "STATE", "VHDX", "BLOCK", "PATH"], slot_rows))
+    return EXIT_OK
+
+
+def _cmd_vhdx_reset(client: LauncherClient, args: argparse.Namespace) -> int:
+    timeout = validate_positive_float(args.timeout, "--timeout")
+    holder = (args.holder or "").strip()
+    if args.unhold and not holder:
+        raise CtlError("使用 --unhold 时必须同时指定 --holder", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+    if args.block_size_mb is not None:
+        validate_positive_int(args.block_size_mb, "--block-size-mb")
+
+    pool_id, slot_id, project_id, _ws = _resolve_vhdx_target(
+        client,
+        pool_id=args.pool,
+        slot_id=args.slot,
+        project_id=args.id,
+        link_name=args.link,
+        require_slot=True,
+    )
+    if args.unhold and not project_id:
+        raise CtlError("使用 --unhold 时必须通过 --link 或 --id 指定工程卡片", error_code="INVALID_PARAMS", exit_code=EXIT_INVALID_PARAMS)
+
+    unheld = False
+    if args.unhold:
+        client.request("POST", f"/api/projects/{urllib.parse.quote(project_id, safe='')}/unhold", {"holder": holder})
+        unheld = True
+
+    payload: dict[str, Any] = {"action": "vhdx-reset", "slot": slot_id}
+    if args.block_size_mb is not None:
+        payload["blockSizeMB"] = args.block_size_mb
+    if holder and not args.unhold:
+        payload["holder"] = holder
+
+    data = client.request(
+        "POST",
+        f"/api/pools/{urllib.parse.quote(pool_id, safe='')}/slots-admin",
+        payload,
+        timeout=timeout,
+    )
+    view = data.get("view") if isinstance(data, dict) and isinstance(data.get("view"), dict) else {}
+    slots = view.get("slots") if isinstance(view.get("slots"), list) else []
+    updated_slot = next((s for s in slots if isinstance(s, dict) and str(s.get("id") or "") == slot_id), None)
+    summary = str(data.get("summary") or f"已重置 VHDX 子盘 {slot_id}") if isinstance(data, dict) else f"已重置 VHDX 子盘 {slot_id}"
+    if args.as_json:
+        _print_json({
+            "ok": True,
+            "action": "reset",
+            "poolId": pool_id,
+            "slotId": slot_id,
+            "projectId": project_id or None,
+            "unheld": unheld,
+            "summary": summary,
+            "slot": updated_slot,
+            "vhdx": view.get("vhdx"),
+        })
+    else:
+        print(f"OK  {summary}" + (f" (unheld={holder})" if unheld else ""))
+    return EXIT_OK
+
+
+def _cmd_vhdx_audit(client: LauncherClient, args: argparse.Namespace) -> int:
+    timeout = validate_positive_float(args.timeout, "--timeout")
+    pool_id, slot_id, _project_id, _ws = _resolve_vhdx_target(
+        client,
+        pool_id=args.pool,
+        slot_id=args.slot,
+        project_id=args.id,
+        link_name=args.link,
+        require_slot=True,
+    )
+    payload: dict[str, Any] = {
+        "action": "vhdx-audit",
+        "slot": slot_id,
+        "skipFileMap": not bool(args.file_map),
+    }
+    data = client.request(
+        "POST",
+        f"/api/pools/{urllib.parse.quote(pool_id, safe='')}/slots-admin",
+        payload,
+        timeout=timeout,
+    )
+    audit = data.get("audit") if isinstance(data, dict) else None
+    summary = str(data.get("summary") or f"完成 {slot_id} VHDX 空间审计") if isinstance(data, dict) else f"完成 {slot_id} VHDX 空间审计"
+    if args.as_json:
+        _print_json({
+            "ok": True,
+            "action": "audit",
+            "poolId": pool_id,
+            "slotId": slot_id,
+            "summary": summary,
+            "audit": audit,
+        })
+    else:
+        print(f"OK  {summary}")
+        bat = audit.get("batSummary") if isinstance(audit, dict) and isinstance(audit.get("batSummary"), dict) else {}
+        if bat:
+            print(
+                f"    fileSize={bat.get('fileSizeGB', '?')} GiB, "
+                f"blockSize={bat.get('blockSizeMB', '?')} MB, "
+                f"allocatedBlocks={bat.get('allocatedBlocks', '?')}"
+            )
+    return EXIT_OK
+
+
 # ---------- Argument parser ----------
 
 
@@ -1948,6 +2157,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_seat_config.add_argument("--enable", action="store_true", help="启用可认领席位")
     p_seat_config.add_argument("--disable", action="store_true", help="停用可认领席位")
     p_seat_config.set_defaults(handler=_cmd_seat_config)
+
+    # vhdx
+    p_vhdx = sub.add_parser("vhdx", help="管理工程池差分 VHDX 子盘（状态/重置/空间审计）")
+    _add_common_options(p_vhdx, is_subparser=True)
+    vhdx_sub = p_vhdx.add_subparsers(dest="vhdx_command", metavar="<action>")
+
+    p_vhdx_status = vhdx_sub.add_parser("status", help="查看池内 VHDX 母盘与子盘状态")
+    _add_common_options(p_vhdx_status, is_subparser=True)
+    p_vhdx_status.add_argument("--pool", default="", help="工程池 ID")
+    p_vhdx_status.add_argument("--slot", default="", help="限定槽位 ID（如 s05）")
+    p_vhdx_status.add_argument("--link", default="", help="目标稳定入口名（linkName）")
+    p_vhdx_status.add_argument("--id", default="", help="目标工程卡片 UUID")
+    p_vhdx_status.set_defaults(handler=_cmd_vhdx_status)
+
+    p_vhdx_reset = vhdx_sub.add_parser("reset", help="秒级重置 VHDX 子盘回干净母盘")
+    _add_common_options(p_vhdx_reset, is_subparser=True)
+    p_vhdx_reset.add_argument("--pool", default="", help="工程池 ID")
+    p_vhdx_reset.add_argument("--slot", default="", help="槽位 ID（如 s05）")
+    p_vhdx_reset.add_argument("--link", default="", help="目标稳定入口名（linkName）")
+    p_vhdx_reset.add_argument("--id", default="", help="目标工程卡片 UUID")
+    p_vhdx_reset.add_argument("--holder", default="", help="Agent 保护持有者标识")
+    p_vhdx_reset.add_argument("--unhold", action="store_true", help="重置前先解除指定 --holder 的 Agent 锁")
+    p_vhdx_reset.add_argument("--block-size-mb", dest="block_size_mb", type=int, default=None, help="可选子盘块大小（MB）")
+    p_vhdx_reset.add_argument("--timeout", type=float, default=180.0, help="HTTP 超时秒数（默认 180）")
+    p_vhdx_reset.set_defaults(handler=_cmd_vhdx_reset)
+
+    p_vhdx_audit = vhdx_sub.add_parser("audit", help="审计 VHDX 子盘空间占用")
+    _add_common_options(p_vhdx_audit, is_subparser=True)
+    p_vhdx_audit.add_argument("--pool", default="", help="工程池 ID")
+    p_vhdx_audit.add_argument("--slot", default="", help="槽位 ID（如 s05）")
+    p_vhdx_audit.add_argument("--link", default="", help="目标稳定入口名（linkName）")
+    p_vhdx_audit.add_argument("--id", default="", help="目标工程卡片 UUID")
+    p_vhdx_audit.add_argument("--file-map", dest="file_map", action="store_true", help="包含物理块文件归因映射（较慢）")
+    p_vhdx_audit.add_argument("--timeout", type=float, default=180.0, help="HTTP 超时秒数（默认 180）")
+    p_vhdx_audit.set_defaults(handler=_cmd_vhdx_audit)
 
     # remotes
     p_remotes = sub.add_parser("remotes", help="管理已保存的远端 filauncherd 节点")

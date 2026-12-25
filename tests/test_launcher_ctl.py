@@ -817,6 +817,110 @@ class LauncherCtlTests(unittest.TestCase):
             "A       AppCore/Bar.h",
         ])
 
+    def test_vhdx_status_reset_and_audit(self) -> None:
+        resolve_resp = {
+            "ok": True,
+            "workspace": {
+                "projectId": "full-1",
+                "origin": "pool",
+                "poolId": "full",
+                "slotId": "s05",
+                "linkName": "trunk-verify",
+                "vhdx": {"base": "b01", "child": "s05", "blockSizeMB": 1, "vhdxPath": "G:/vhdx/b01/verify-s05.vhdx"},
+            },
+        }
+        admin_view = {
+            "slots": [
+                {
+                    "id": "s05",
+                    "branch": "trunk",
+                    "state": "idle",
+                    "path": "G:/slots/s05",
+                    "vhdx": {"base": "b01", "child": "s05", "blockSizeMB": 1, "vhdxPath": "G:/vhdx/b01/verify-s05.vhdx"},
+                }
+            ],
+            "vhdx": {
+                "bases": [{"baseKey": "b01", "branch": "trunk", "chainDepth": 0, "childrenCount": 1, "label": "主干"}],
+            },
+        }
+        self.srv.route("POST", "/api/projects/resolve", lambda _p, _b: (200, resolve_resp))
+        self.srv.route("GET", "/api/pools/full/slots-admin", lambda _p, _b: (200, admin_view))
+        self.srv.route("POST", "/api/projects/full-1/unhold", lambda _p, b: (200, {"ok": True, "holder": b.get("holder")}))
+
+        def _handle_admin_post(_p: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            action = body.get("action")
+            if action == "vhdx-reset":
+                return 200, {"ok": True, "summary": "已重置 s05", "view": admin_view}
+            if action == "vhdx-audit":
+                return 200, {"ok": True, "summary": "审计完成", "audit": {"batSummary": {"fileSizeGB": 1.5, "blockSizeMB": 1, "allocatedBlocks": 1536}}}
+            return 400, {"error": f"unexpected action {action}"}
+
+        self.srv.route("POST", "/api/pools/full/slots-admin", _handle_admin_post)
+
+        # 1. status via --pool
+        rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "status", "--pool", "full", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertEqual(json.loads(out)["poolId"], "full")
+
+        # 2. status via --link
+        rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "status", "--link", "trunk-verify", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        data = json.loads(out)
+        self.assertEqual(data["slotId"], "s05")
+        self.assertEqual(data["slot"]["id"], "s05")
+
+        # 3. reset via --link --unhold --holder
+        self.srv.requests.clear()
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir), "vhdx", "reset",
+            "--link", "trunk-verify", "--unhold", "--holder", "agent-video", "--json",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        r_data = json.loads(out)
+        self.assertTrue(r_data["unheld"])
+        paths = [(r["method"], r["path"]) for r in self.srv.requests]
+        self.assertIn(("POST", "/api/projects/full-1/unhold"), paths)
+        reset_req = next(r for r in self.srv.requests if r["path"] == "/api/pools/full/slots-admin")
+        self.assertEqual(reset_req["body"], {"action": "vhdx-reset", "slot": "s05"})
+
+        # 4. reset via --link --holder (without --unhold passes holder to backend)
+        self.srv.requests.clear()
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir), "vhdx", "reset",
+            "--link", "trunk-verify", "--holder", "agent-video", "--json",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertFalse(json.loads(out)["unheld"])
+        reset_req = next(r for r in self.srv.requests if r["path"] == "/api/pools/full/slots-admin")
+        self.assertEqual(reset_req["body"], {"action": "vhdx-reset", "slot": "s05", "holder": "agent-video"})
+
+        # 5. reset via --pool --slot
+        rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "reset", "--pool", "full", "--slot", "s05", "--block-size-mb", "1", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertEqual(json.loads(out)["slotId"], "s05")
+
+        # 6. reset missing target / --unhold without --holder
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "reset", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_INVALID_PARAMS)
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "reset", "--link", "trunk-verify", "--unhold", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_INVALID_PARAMS)
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "reset", "--pool", "full", "--slot", "s05", "--unhold", "--holder", "a", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_INVALID_PARAMS)
+
+        # 7. audit default and --file-map
+        self.srv.requests.clear()
+        rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "audit", "--link", "trunk-verify", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertEqual(json.loads(out)["audit"]["batSummary"]["fileSizeGB"], 1.5)
+        audit_req = next(r for r in self.srv.requests if r["path"] == "/api/pools/full/slots-admin")
+        self.assertEqual(audit_req["body"]["skipFileMap"], True)
+
+        self.srv.requests.clear()
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "vhdx", "audit", "--pool", "full", "--slot", "s05", "--file-map", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        audit_req = next(r for r in self.srv.requests if r["path"] == "/api/pools/full/slots-admin")
+        self.assertEqual(audit_req["body"]["skipFileMap"], False)
+
     # ---------- CLI routing via toolset.py launcher-ctl ----------
 
     def test_cli_run_cli_and_toolset_py_launcher_ctl_end_to_end(self) -> None:

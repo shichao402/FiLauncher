@@ -666,6 +666,52 @@ Set-Partition -InputObject $part -NewDriveLetter {vhdx.ps_quote(letter)} | Out-N
                 except Exception:
                     pass
 
+    def test_vhdx_slot_reset_ignore_hold_id(self) -> None:
+        pool_root = self.tmp / "pool_reset"
+        store_root = self.tmp / "vhdx_reset"
+        base_store = store_root / "b01"
+        base_store.mkdir(parents=True)
+        (base_store / "base.vhdx").write_bytes(b"0")
+        vhdx.save_manifest(base_store, {"version": 1, "base": str(base_store / "base.vhdx"), "dailyChain": [], "head": str(base_store / "base.vhdx"), "children": {}})
+        pool_root.mkdir(parents=True)
+        (pool_root / "pool.toml").write_text(f'[vhdx]\nstoreRoot = "{store_root.as_posix()}"\n', encoding="utf-8")
+
+        def make_view(holds: list[dict]) -> dict:
+            return {
+                "slots": [{
+                    "id": "s05",
+                    "branch": "trunk",
+                    "path": str(self.tmp / "slots" / "s05"),
+                    "phase": "ready",
+                    "state": "idle",
+                    "holds": holds,
+                    "lease": None,
+                    "vhdx": {"base": "b01", "child": "s05", "vhdxPath": str(base_store / "verify-s05.vhdx"), "blockSizeMB": 1},
+                }]
+            }
+
+        ctx = mock.MagicMock()
+        # 1) Matching filauncher-agent:* hold is ignored
+        with (
+            mock.patch.object(launcher, "pool_status", return_value=make_view([{"id": "filauncher-agent:video-1"}])),
+            mock.patch.object(vhdx, "reset_child", return_value={"vhdx": str(base_store / "verify-s05.vhdx"), "createMethod": "virtdisk:1MB", "elapsedMs": 12}) as m_reset,
+        ):
+            res = launcher.vhdx_slot_reset(ctx, {}, {"poolRoot": str(pool_root), "slot": "s05", "ignoreHoldId": "filauncher-agent:video-1"})
+            self.assertIn("已重置", res["summary"])
+            m_reset.assert_called_once()
+
+        # 2) Different agent hold still blocks
+        with mock.patch.object(launcher, "pool_status", return_value=make_view([{"id": "filauncher-agent:other"}])):
+            with self.assertRaises(launcher.ToolError) as cm:
+                launcher.vhdx_slot_reset(ctx, {}, {"poolRoot": str(pool_root), "slot": "s05", "ignoreHoldId": "filauncher-agent:video-1"})
+            self.assertEqual(cm.exception.exit_code, 21)
+
+        # 3) Non-agent hold (e.g. pin / session) cannot be ignored even if passed
+        with mock.patch.object(launcher, "pool_status", return_value=make_view([{"id": "filauncher-pin:story1"}])):
+            with self.assertRaises(launcher.ToolError) as cm:
+                launcher.vhdx_slot_reset(ctx, {}, {"poolRoot": str(pool_root), "slot": "s05", "ignoreHoldId": "filauncher-pin:story1"})
+            self.assertEqual(cm.exception.exit_code, 21)
+
     def test_1mb_child_creation_on_4mb_parent_windows(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows only")
