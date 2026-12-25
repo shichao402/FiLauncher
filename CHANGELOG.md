@@ -1,5 +1,11 @@
 # FiLauncher Changelog
 
+## 0.3.0
+
+- 新增 VHDX 隐藏母盘与差分派生架构：支持多盘 `[vhdx].storeRoots`、泛化母盘编号（`bNN`）、显示名称/标签/备注元数据与 `virtdisk.dll` 重挂父盘/重命名，并新增「设置 → 工程管理 → 母盘与派生」可视化树状工作台（含分支亲缘路由实时模拟器、子盘空间审计与重置、物理槽位异步升级/转回）。
+- 修复「母盘与派生」在设置轮询期间自动跳回首个启用 VHDX 池与刷新按钮闪烁的问题，并加固定时维护：`vhdx_base_maintain_begin` 仅暂退同分支干净子盘、采用两阶段检查与回滚机制、补齐跨步骤 `hold` 保护、修复 `inspection.slotId` 活跃占用识别、纳入 `svn-io` 配额并放宽超时且不再静默吞错。
+- 将 `pool-engine` 的 `svn status --xml` 改为流式逐 `<entry>` 解析（`SvnStatusXmlStream`），根除超大工作副本（>512 MiB XML）触发的 `RangeError: Invalid string length`；同时修复 VHDX 挂载点 `svn revert` 与 `System Volume Information` 兼容问题，并优先新建 VHDX 子盘而非挤占空闲槽位。
+
 ## 0.2.1
 
 - 新增「设置 → 工程管理 → 工程卡片」主从双栏工作台（替代旧版「本地工程」与首页行内编辑）：集中管理池化与直连工程卡片，支持搜索与来源/策略筛选、单卡独立保存与 `Ctrl+S`、脏草稿轮询保护、切卡未保存拦截及所属项目集直达跳转。
