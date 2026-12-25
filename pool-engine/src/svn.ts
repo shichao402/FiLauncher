@@ -8,7 +8,7 @@ import path from "node:path";
 import { runCommand, spawnCaptured } from "../shared/exec";
 import { listOccupants } from "../shared/occupants";
 import { appendLog, cleanupAfterInterrupt, SVN_GRACEFUL_MS, SVN_WC_WRITE, tailLines } from "../shared/svn-run";
-import { createUpdateProgress, parseStatusItems, relativeTo, type StatusItem } from "../shared/svn-status";
+import { createUpdateProgress, parseStatusItems, relativeTo, SvnStatusXmlStream, type StatusItem } from "../shared/svn-status";
 import type { ToolRunContext } from "../shared/types";
 import { isDepth, isFullCheckout, joinRel, SparsePlan, type Depth, type DirDepth, type SparseSpec } from "./sparse";
 
@@ -253,15 +253,25 @@ export function summarizeStatus(items: StatusItem[]): StatusSummary {
   return { versioned, unversioned, problems, incomplete, switched, wcLocked };
 }
 
+export async function svnStatusItems(
+  ctx: SvnCtx,
+  args: string[],
+  options: Omit<SvnRunOptions, "onLine" | "progress"> = {},
+): Promise<StatusItem[]> {
+  const stream = new SvnStatusXmlStream();
+  await svn(ctx, args, { ...options, onLine: (line) => stream.push(line + "\n") });
+  return stream.finish();
+}
+
 export async function svnStatus(ctx: SvnCtx, wc: string, timeoutMs?: number): Promise<StatusSummary> {
-  const result = await svn(ctx, ["status", "--xml", wc], { timeoutMs: timeoutMs ?? Math.min(ctx.timeoutMs, 10 * 60_000) });
-  return summarizeStatus(parseStatusXml(result.stdout).map((it) => ({ ...it, path: relTo(wc, it.path, ctx.cwd) })));
+  const items = await svnStatusItems(ctx, ["status", "--xml", wc], { timeoutMs: timeoutMs ?? Math.min(ctx.timeoutMs, 10 * 60_000) });
+  return summarizeStatus(items.map((it) => ({ ...it, path: relTo(wc, it.path, ctx.cwd) })));
 }
 
 /** 后台删除整个槽位前，额外检查普通状态命令会隐藏的 ignored 项和独立的外部工作副本。 */
 export async function hasLocalOnlyContents(ctx: SvnCtx, wc: string): Promise<boolean> {
-  const { stdout } = await svn(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(ctx.timeoutMs, 10 * 60_000) });
-  return parseStatusXml(stdout).some(({ item }) => ["unversioned", "ignored", "added", "replaced", "external"].includes(item));
+  const items = await svnStatusItems(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(ctx.timeoutMs, 10 * 60_000) });
+  return items.some(({ item }) => ["unversioned", "ignored", "added", "replaced", "external"].includes(item));
 }
 
 /** svn 报的工作副本阻碍类错误（未纳管文件挡路、树冲突），切换遇到时把槽位标为 blocked。 */

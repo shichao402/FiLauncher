@@ -147,7 +147,7 @@ function peekResultJson(argv: string[]): string | undefined {
   return undefined;
 }
 
-type ResultFile = { detail: string; skipped?: boolean; choices?: unknown; summary?: string; pool?: unknown; disks?: unknown; maintenance?: unknown; placement?: unknown; cleanupSlots?: unknown };
+type ResultFile = { detail: string; skipped?: boolean; choices?: unknown; summary?: string; pool?: unknown; disks?: unknown; target?: unknown; maintenance?: unknown; placement?: unknown; cleanupSlots?: unknown };
 
 /** 只挑出工具给了值的附加字段。 */
 function extras(result: ToolRunResult): Omit<ResultFile, "detail" | "skipped"> {
@@ -156,6 +156,7 @@ function extras(result: ToolRunResult): Omit<ResultFile, "detail" | "skipped"> {
   if (result.summary !== undefined) out.summary = result.summary;
   if (result.pool !== undefined) out.pool = result.pool;
   if (result.disks !== undefined) out.disks = result.disks;
+  if (result.target !== undefined) out.target = result.target;
   if (result.maintenance !== undefined) out.maintenance = result.maintenance;
   if (result.placement !== undefined) out.placement = result.placement;
   if (result.cleanupSlots !== undefined) out.cleanupSlots = result.cleanupSlots;

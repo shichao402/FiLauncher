@@ -117,6 +117,57 @@ export function parseStatusItems(xml: string): StatusItem[] {
   return out;
 }
 
+/**
+ * 增量流式解析 `svn status --xml` 输出，避免超大工作副本（>512 MiB XML）
+ * 撑爆 V8 字符串上限导致 `RangeError: Invalid string length`。
+ */
+export class SvnStatusXmlStream {
+  private buf = "";
+  private readonly items: StatusItem[] = [];
+
+  push(chunk: string): void {
+    if (!chunk) return;
+    this.buf += chunk;
+    let searchFrom = 0;
+    while (true) {
+      const start = this.buf.indexOf("<entry", searchFrom);
+      if (start < 0) {
+        this.buf = this.buf.length > 6 ? this.buf.slice(this.buf.length - 6) : this.buf;
+        return;
+      }
+      const afterTag = this.buf[start + 6];
+      if (afterTag !== undefined && !/[\s>]/.test(afterTag)) {
+        searchFrom = start + 6;
+        continue;
+      }
+      const end = this.buf.indexOf("</entry>", start);
+      if (end < 0) {
+        if (start > 0) this.buf = this.buf.slice(start);
+        return;
+      }
+      const block = this.buf.slice(start, end + 8);
+      for (const item of parseStatusItems(block)) {
+        this.items.push(item);
+      }
+      searchFrom = end + 8;
+      if (searchFrom >= this.buf.length) {
+        this.buf = "";
+        return;
+      }
+    }
+  }
+
+  finish(): StatusItem[] {
+    if (this.buf.includes("</entry>")) {
+      for (const item of parseStatusItems(this.buf)) {
+        this.items.push(item);
+      }
+    }
+    this.buf = "";
+    return this.items;
+  }
+}
+
 /** svn 输出的路径（绝对，或在 cwd 之下时相对 cwd）转成相对工作副本根、正斜杠；根本身为 "."。 */
 export function relativeTo(wc: string, p: string, cwd?: string): string {
   const resolved = Boolean(cwd) && !path.isAbsolute(p);

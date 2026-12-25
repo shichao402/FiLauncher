@@ -3,14 +3,15 @@
  * 备份命中 backup.directories × backup.patterns 的改动，还原或丢弃其余全部改动，冲突以切换目标为准。
  * 不保留现场、不标阻塞；原地保留目录整体不动。
  */
-import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createArchiveDir } from "../shared/svn-archive";
-import { parseStatusItems, relativeTo, type StatusItem } from "../shared/svn-status";
+import { relativeTo, type StatusItem } from "../shared/svn-status";
 import { archiveRootFor, samePath } from "./archive";
 import { backupMatcher, preserveAncestorMatcher, preserveMatcher, type BackupPolicy } from "./cleanup-policy";
 import type { PoolPaths, Slot } from "./state";
-import { Cancelled, svn, svnBusy, type SvnCtx } from "./svn";
+import { Cancelled, svn, svnBusy, svnStatusItems, type SvnCtx } from "./svn";
 
 export class PreservedCollision extends Error {}
 
@@ -86,12 +87,18 @@ function decode(text: string): string {
 }
 
 async function changes(ctx: SvnCtx, wc: string): Promise<StatusItem[]> {
-  const result = await svn(ctx, ["status", "--xml", "--no-ignore", `${wc}@`]);
-  return parseStatusItems(result.stdout).map((x) => ({ ...x, path: relative(wc, x.path, ctx.cwd) }));
+  const items = await svnStatusItems(ctx, ["status", "--xml", "--no-ignore", `${wc}@`]);
+  return items.map((x) => ({ ...x, path: relative(wc, x.path, ctx.cwd) }));
 }
 
 function changed(item: StatusItem) {
   return !["normal", "none"].includes(item.item) || !["normal", "none"].includes(item.props) || item.treeConflicted;
+}
+
+const VOLUME_SYSTEM_ROOTS = new Set(["system volume information", "$recycle.bin"]);
+function isVolumeSystemRoot(rel: string): boolean {
+  const first = rel.split("/")[0]?.toLowerCase() ?? "";
+  return VOLUME_SYSTEM_ROOTS.has(first);
 }
 
 function localOnly(item: StatusItem) {
@@ -118,6 +125,7 @@ function inventory(status: StatusItem[], policy: BackupPolicy, wc: string): Clea
   };
   for (const item of status) {
     const rel = item.path;
+    if (isVolumeSystemRoot(rel)) continue;
     if (item.item === "incomplete" && ["normal", "none"].includes(item.props) && !item.treeConflicted) continue;
     if (!changed(item) || matcher.preserve(rel) || preserveAncestor(rel)) continue;
     const state = item.treeConflicted ? "tree-conflict" : item.props === "conflicted" ? "conflicted" : item.item;
@@ -132,7 +140,7 @@ function inventory(status: StatusItem[], policy: BackupPolicy, wc: string): Clea
 }
 
 function deletionRoots(status: StatusItem[], preserve: (rel: string) => boolean, preserveAncestor: (rel: string) => boolean = () => false): string[] {
-  const targets = status.filter((item) => !preserve(item.path) && !preserveAncestor(item.path) && (localOnly(item) || ["added", "replaced"].includes(item.item)))
+  const targets = status.filter((item) => !isVolumeSystemRoot(item.path) && !preserve(item.path) && !preserveAncestor(item.path) && (localOnly(item) || ["added", "replaced"].includes(item.item)))
     .map((item) => item.path).sort((a, b) => a.length - b.length);
   const roots = new Set<string>();
   for (const rel of targets) {
@@ -201,7 +209,41 @@ export async function converge(
     renameSync(path.join(archive, "backup.pending"), path.join(archive, "backup.json"));
   }
   cancelled(ctx);
-  await svn(ctx, ["revert", "-R", `${wc}@`], { wc });
+  const versioned = status.filter((item) => changed(item) && !localOnly(item) && !isVolumeSystemRoot(item.path));
+  if (versioned.length > 0) {
+    const rootChanged = versioned.some((item) => item.path === ".");
+    const rawChildren = versioned
+      .filter((item) => item.path !== ".")
+      .map((item) => item.path)
+      .sort((a, b) => a.length - b.length);
+    const childRoots = new Set<string>();
+    for (const rel of rawChildren) {
+      let parent = path.posix.dirname(rel);
+      let covered = false;
+      while (parent !== ".") {
+        if (childRoots.has(parent)) {
+          covered = true;
+          break;
+        }
+        parent = path.posix.dirname(parent);
+      }
+      if (!covered) childRoots.add(rel);
+    }
+    if (childRoots.size > 0) {
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "fi-svn-revert-"));
+      const targetsFile = path.join(tmpDir, "targets.txt");
+      try {
+        const lines = [...childRoots].map((rel) => `${path.join(wc, rel)}@`);
+        writeFileSync(targetsFile, lines.join("\n") + "\n", "utf8");
+        await svn(ctx, ["revert", "-R", "--targets", targetsFile], { wc });
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+    if (rootChanged) {
+      await svn(ctx, ["revert", "--depth", "empty", `${wc}@`], { wc });
+    }
+  }
   const preserveFn = preserveMatcher(policy);
   const preserveAncestorFn = preserveAncestorMatcher(policy);
   const afterRevert = await changes(ctx, wc);

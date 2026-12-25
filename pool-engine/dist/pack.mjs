@@ -217,6 +217,7 @@ function extras(result) {
   if (result.summary !== void 0) out.summary = result.summary;
   if (result.pool !== void 0) out.pool = result.pool;
   if (result.disks !== void 0) out.disks = result.disks;
+  if (result.target !== void 0) out.target = result.target;
   if (result.maintenance !== void 0) out.maintenance = result.maintenance;
   if (result.placement !== void 0) out.placement = result.placement;
   if (result.cleanupSlots !== void 0) out.cleanupSlots = result.cleanupSlots;
@@ -1134,10 +1135,11 @@ function hasSlotLimit(config) {
   return typeof config.maxSlots === "number" && config.maxSlots > 0;
 }
 var CONFIG_FILE = "pool.toml";
-var TOP_KEYS = /* @__PURE__ */ new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "variables"]);
+var TOP_KEYS = /* @__PURE__ */ new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "variables"]);
 var BRANCH_KEYS = /* @__PURE__ */ new Set(["pattern", "listFrom", "recentDays"]);
 var STORAGE_KEYS = /* @__PURE__ */ new Set(["roots", "minFreeGiB"]);
 var ROOT_KEYS = /* @__PURE__ */ new Set(["path", "minFreeGiB"]);
+var VHDX_KEYS = /* @__PURE__ */ new Set(["storeRoot", "storeRoots", "baseBlockSizeMB", "childBlockSizeMB", "defaultBaseSizeGB", "maintRoot"]);
 var TTL_RE = /^(\d+)(m|h|d|w)$/;
 function isTtl(value) {
   return value === "forever" || TTL_RE.test(value) && Number(value.match(TTL_RE)[1]) > 0;
@@ -1247,6 +1249,7 @@ function parseConfig(text) {
     if (!isBranchName(name)) fail("", "projects", `\u5206\u652F\u540D\u4E0D\u5408\u6CD5\uFF1A${name}`);
   }
   const storage = parseStorage(table("storage", STORAGE_KEYS), fail, int);
+  const vhdx = raw.vhdx !== void 0 ? parseVhdx(table("vhdx", VHDX_KEYS), fail, int, str) : void 0;
   const variables = parseVariables(raw.variables, fail);
   return {
     maxSlots,
@@ -1258,8 +1261,64 @@ function parseConfig(text) {
     tags,
     patchRetentionDays,
     storage,
+    ...vhdx ? { vhdx } : {},
     variables
   };
+}
+function isPowerOfTwoMB(n) {
+  return Number.isInteger(n) && n >= 1 && n <= 256 && (n & n - 1) === 0;
+}
+function normalizeVhdxDir(dirRaw, key2, fail) {
+  const trimmed = dirRaw.trim();
+  if (!trimmed || !path2.isAbsolute(trimmed) || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(trimmed)) {
+    fail("vhdx", key2, `\u5E94\u4E3A\u672C\u673A\u7EDD\u5BF9\u76EE\u5F55\uFF1A${dirRaw}`);
+  }
+  if (path2.resolve(trimmed) === path2.parse(path2.resolve(trimmed)).root || /[\u0000-\u001f]/.test(trimmed)) {
+    fail("vhdx", key2, `\u4E0D\u80FD\u4F7F\u7528\u76D8\u6839\u6216\u542B\u63A7\u5236\u5B57\u7B26\u7684\u76EE\u5F55\uFF1A${dirRaw}`);
+  }
+  return path2.normalize(trimmed).replace(/[\\/]+$/, "");
+}
+function parseVhdx(raw, fail, int, str) {
+  const collected = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushRoot = (candidate, key2) => {
+    const norm = normalizeVhdxDir(candidate, key2, fail);
+    const k = storageKey(norm);
+    if (!seen.has(k)) {
+      seen.add(k);
+      collected.push(norm);
+    }
+  };
+  if (raw.storeRoots !== void 0) {
+    if (!Array.isArray(raw.storeRoots) || raw.storeRoots.length === 0) {
+      fail("vhdx", "storeRoots", "\u5E94\u4E3A\u975E\u7A7A\u5B57\u7B26\u4E32\u6570\u7EC4");
+    }
+    for (const item of raw.storeRoots) {
+      if (typeof item !== "string" || !item.trim()) {
+        fail("vhdx", "storeRoots", "\u6BCF\u9879\u5E94\u4E3A\u975E\u7A7A\u76EE\u5F55\u5B57\u7B26\u4E32");
+      }
+      pushRoot(item, "storeRoots");
+    }
+  }
+  if (raw.storeRoot !== void 0) {
+    const storeRootRaw = str("vhdx", "storeRoot", raw.storeRoot);
+    pushRoot(storeRootRaw, "storeRoot");
+  }
+  if (collected.length === 0) {
+    fail("vhdx", "storeRoot", "\u7F3A\u5C11 storeRoot \u6216 storeRoots");
+  }
+  const storeRoot = collected[0];
+  const baseBlockSizeMB = int("vhdx", "baseBlockSizeMB", raw.baseBlockSizeMB, 4, 1);
+  if (!isPowerOfTwoMB(baseBlockSizeMB)) fail("vhdx", "baseBlockSizeMB", "\u5E94\u4E3A 1..256 \u4E4B\u95F4\u7684 2 \u7684\u5E42");
+  const childBlockSizeMB = int("vhdx", "childBlockSizeMB", raw.childBlockSizeMB, 1, 1);
+  if (!isPowerOfTwoMB(childBlockSizeMB)) fail("vhdx", "childBlockSizeMB", "\u5E94\u4E3A 1..256 \u4E4B\u95F4\u7684 2 \u7684\u5E42");
+  const defaultBaseSizeGB = int("vhdx", "defaultBaseSizeGB", raw.defaultBaseSizeGB, 1400, 100);
+  if (defaultBaseSizeGB > 65536) fail("vhdx", "defaultBaseSizeGB", "\u5E94\u4E3A 100..65536 \u4E4B\u95F4\u7684\u6574\u6570");
+  let maintRoot = path2.join(storeRoot, ".maint");
+  if (raw.maintRoot !== void 0) {
+    maintRoot = normalizeVhdxDir(str("vhdx", "maintRoot", raw.maintRoot), "maintRoot", fail);
+  }
+  return { storeRoot, storeRoots: collected, baseBlockSizeMB, childBlockSizeMB, defaultBaseSizeGB, maintRoot };
 }
 function parseVariables(raw, fail) {
   if (raw === void 0) return {};
@@ -1331,6 +1390,20 @@ function validateConfigForPool(root, config) {
       throw new ConfigError(`${CONFIG_FILE} storage.roots\uFF1A${r.path} \u4E0D\u80FD\u5305\u542B\u6C60\u5B9A\u4E49\u76EE\u5F55 ${root}`);
     }
   }
+  if (config.vhdx) {
+    const rootsToCheck = config.vhdx.storeRoots.length ? config.vhdx.storeRoots : [config.vhdx.storeRoot];
+    for (const sr of rootsToCheck) {
+      const storeKey = storageKey(path2.resolve(sr));
+      const relInPool = path2.relative(pool, storeKey);
+      if (relInPool === "" || relInPool !== ".." && !relInPool.startsWith(`..${path2.sep}`) && !path2.isAbsolute(relInPool)) {
+        throw new ConfigError(`${CONFIG_FILE} vhdx.storeRoot\uFF1A${sr} \u4E0D\u80FD\u5728\u6C60\u5B9A\u4E49\u76EE\u5F55 ${root} \u91CC\u9762`);
+      }
+      const relContainsPool = path2.relative(storeKey, pool);
+      if (relContainsPool === "" || relContainsPool !== ".." && !relContainsPool.startsWith(`..${path2.sep}`) && !path2.isAbsolute(relContainsPool)) {
+        throw new ConfigError(`${CONFIG_FILE} vhdx.storeRoot\uFF1A${sr} \u4E0D\u80FD\u5305\u542B\u6C60\u5B9A\u4E49\u76EE\u5F55 ${root}`);
+      }
+    }
+  }
   return config;
 }
 function tomlString(value) {
@@ -1395,6 +1468,71 @@ function saveStorageConfig(root, roots, minFreeGiB) {
   if (!existsSync(file)) throw new ConfigError(`\u6C60\u6839 ${root} \u4E0B\u6CA1\u6709 ${CONFIG_FILE}`);
   const original = readFileSync(file, "utf8");
   const updated = updateStorageConfigText(original, roots, minFreeGiB);
+  const parsed = validateConfigForPool(root, parseConfig(updated));
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync2(tmp, updated, "utf8");
+  renameSync(tmp, file);
+  return parsed;
+}
+function updateVhdxConfigText(text, vhdx) {
+  const hasBom = text.startsWith("\uFEFF");
+  const body = hasBom ? text.slice(1) : text;
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const lines = body.split(/\r?\n/);
+  let start = -1;
+  let end = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    const header = trimmed.match(/^\[\s*([^\]]+?)\s*\]/);
+    if (!header) continue;
+    if (start === -1) {
+      if (header[1] === "vhdx") start = i;
+    } else {
+      end = i;
+      break;
+    }
+  }
+  let nextLines;
+  if (vhdx === null) {
+    if (start !== -1) {
+      const before = lines.slice(0, start);
+      while (before.length > 0 && before[before.length - 1].trim() === "") before.pop();
+      const after = lines.slice(end);
+      nextLines = after.length > 0 ? [...before, "", ...after] : before;
+    } else {
+      nextLines = lines;
+    }
+  } else {
+    const roots = vhdx.storeRoots.length ? vhdx.storeRoots : [vhdx.storeRoot];
+    const block = [
+      "[vhdx]",
+      `storeRoot = ${tomlString(path2.normalize(roots[0]).replace(/[\\/]+$/, ""))}`,
+      `storeRoots = [`,
+      ...roots.map((r) => `  ${tomlString(path2.normalize(r).replace(/[\\/]+$/, ""))},`),
+      `]`,
+      `baseBlockSizeMB = ${vhdx.baseBlockSizeMB}`,
+      `childBlockSizeMB = ${vhdx.childBlockSizeMB}`,
+      `defaultBaseSizeGB = ${vhdx.defaultBaseSizeGB}`
+    ];
+    if (start !== -1) {
+      const hadTrailingBlank = end < lines.length && end > start && lines[end - 1].trim() === "";
+      const replacement = hadTrailingBlank ? [...block, ""] : block;
+      nextLines = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+    } else {
+      const kept = [...lines];
+      while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+      nextLines = kept.length > 0 ? [...kept, "", ...block, ""] : [...block, ""];
+    }
+  }
+  let out = nextLines.join(eol);
+  if (!out.endsWith(eol)) out += eol;
+  return (hasBom ? "\uFEFF" : "") + out;
+}
+function saveVhdxConfig(root, vhdx) {
+  const file = configPath(root);
+  if (!existsSync(file)) throw new ConfigError(`\u6C60\u6839 ${root} \u4E0B\u6CA1\u6709 ${CONFIG_FILE}`);
+  const original = readFileSync(file, "utf8");
+  const updated = updateVhdxConfigText(original, vhdx);
   const parsed = validateConfigForPool(root, parseConfig(updated));
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync2(tmp, updated, "utf8");
@@ -1679,6 +1817,40 @@ var slotEdit = {
   supportsResultJson: true,
   params: [slotParam, slotVars]
 };
+var slotBindVhdx = {
+  id: "slot-bind-vhdx",
+  displayName: "\u7ED1\u5B9A\u69FD\u4F4D VHDX \u5B50\u76D8",
+  description: "\u5728 state.json \u4E2D\u8BB0\u5F55\u6216\u6E05\u9664\u69FD\u4F4D\u5173\u8054\u7684\u5DEE\u5206 VHDX \u5B50\u76D8\u5143\u4FE1\u606F",
+  kind: "action",
+  idempotent: true,
+  supportsDryRun: true,
+  supportsResultJson: true,
+  params: [
+    slotParam,
+    { name: "base", type: "string", label: "\u9690\u85CF\u6BCD\u76D8\u952E\u540D" },
+    { name: "child", type: "string", label: "\u5B50\u76D8\u540D\u79F0" },
+    { name: "vhdxPath", type: "string", label: "\u5B50\u76D8\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84" },
+    { name: "blockSizeMb", type: "number", label: "\u5B50\u76D8\u5757\u5927\u5C0F\uFF08MB\uFF09" },
+    { name: "clear", type: "boolean", default: false, label: "\u6E05\u9664\u7ED1\u5B9A" }
+  ]
+};
+var vhdxConfigSet = {
+  id: "vhdx-config-set",
+  displayName: "\u914D\u7F6E VHDX \u9690\u85CF\u6BCD\u76D8\u7B56\u7565",
+  description: "\u542F\u7528\u3001\u4FEE\u6539\u6216\u5173\u95ED pool.toml \u7684 [vhdx] \u6BB5\uFF08\u652F\u6301\u591A\u6BCD\u76D8\u76EE\u5F55 storeRoots\uFF09",
+  kind: "action",
+  idempotent: true,
+  supportsDryRun: true,
+  supportsResultJson: true,
+  params: [
+    { name: "storeRoots", type: "string", label: "\u6BCD\u76D8\u76EE\u5F55\u5217\u8868\uFF08JSON \u5B57\u7B26\u4E32\u6570\u7EC4\uFF09" },
+    { name: "baseBlockSizeMb", type: "number", label: "\u6BCD\u76D8\u5757\u5927\u5C0F\uFF08MB\uFF09" },
+    { name: "childBlockSizeMb", type: "number", label: "\u5B50\u76D8\u5757\u5927\u5C0F\uFF08MB\uFF09" },
+    { name: "defaultBaseSizeGb", type: "number", label: "\u9ED8\u8BA4\u6BCD\u76D8\u4E0A\u9650\uFF08GiB\uFF09" },
+    { name: "createDirs", type: "boolean", default: true, label: "\u76EE\u5F55\u4E0D\u5B58\u5728\u65F6\u81EA\u52A8\u521B\u5EFA" },
+    { name: "clear", type: "boolean", default: false, label: "\u5173\u95ED [vhdx]" }
+  ]
+};
 var storageAdd = {
   id: "storage-add",
   displayName: "\u65B0\u589E\u5B58\u50A8\u76EE\u5F55",
@@ -1745,6 +1917,8 @@ var manifest = {
     slotPurgeBegin,
     slotPurgeFinish,
     slotEdit,
+    slotBindVhdx,
+    vhdxConfigSet,
     storageAdd,
     storageUpdate,
     storageRemove
@@ -2403,103 +2577,30 @@ function tailLines(text, count = 8) {
 import { copyFileSync, lstatSync as lstatSync2, mkdirSync as mkdirSync5, mkdtempSync as mkdtempSync2, readlinkSync, realpathSync as realpathSync2, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync2, symlinkSync, unlinkSync as unlinkSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import path9 from "node:path";
 
-// shared/svn-status.ts
-import path6 from "node:path";
-function parseStatusItems(xml) {
-  const out = [];
-  const re = /<entry\b([^>]*)>([\s\S]*?)<\/entry>/g;
-  let match;
-  while (match = re.exec(xml)) {
-    const p = /\bpath="([^"]*)"/.exec(match[1])?.[1];
-    const wc = /<wc-status\b([^>]*)>([\s\S]*?)<\/wc-status>|<wc-status\b([^>]*)\/>/.exec(match[2]);
-    if (p === void 0 || !wc) continue;
-    const attrs = wc[1] ?? wc[3] ?? "";
-    const body = wc[2] ?? "";
-    const get = (name) => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
-    out.push({
-      path: decodeXml(p).replace(/\\/g, "/"),
-      item: get("item") ?? "normal",
-      props: get("props") ?? "none",
-      treeConflicted: get("tree-conflicted") === "true",
-      wcLocked: get("wc-locked") === "true",
-      switched: get("switched") === "true",
-      copied: get("copied") === "true",
-      locked: /<lock>/.test(body)
-    });
-  }
-  return out;
-}
-function relativeTo(wc, p, cwd) {
-  const resolved = Boolean(cwd) && !path6.isAbsolute(p);
-  const norm = (resolved ? path6.resolve(cwd, p) : p).replace(/\\/g, "/");
-  const root = (resolved ? path6.resolve(wc) : wc).replace(/\\/g, "/").replace(/\/+$/, "");
-  const fold = (s) => process.platform === "win32" ? s.toLowerCase() : s;
-  if (fold(norm) === fold(root)) return ".";
-  if (fold(norm).startsWith(`${fold(root)}/`)) return norm.slice(root.length + 1);
-  return norm;
-}
-function decodeXml(value) {
-  return value.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-}
-function isSvnUpdateItemLine(line) {
-  const match = /^([ADUCGER ]{4}) (\S.*)$/.exec(line);
-  return match !== null && match[1].trim() !== "";
-}
-function createUpdateProgress(options) {
-  const intervalMs = options.intervalMs ?? 1e3;
-  const now = options.now ?? Date.now;
-  let count = 0;
-  let lastAt = -Infinity;
-  const describe = () => {
-    if (options.total > 0) {
-      return {
-        message: `\u66F4\u65B0\u6587\u4EF6 ${count}/${options.total}`,
-        percent: Math.min(99, Math.floor(count / options.total * 100))
-      };
-    }
-    return { message: `\u66F4\u65B0\u6587\u4EF6 ${count}`, percent: null };
-  };
-  return {
-    line: (line) => {
-      if (!isSvnUpdateItemLine(line)) return;
-      count += 1;
-      const at = now();
-      if (at - lastAt < intervalMs) return;
-      lastAt = at;
-      const { message, percent } = describe();
-      options.emit(message, percent);
-    },
-    finish: () => {
-      options.emit(`\u66F4\u65B0\u5B8C\u6210\uFF0C\u5171 ${count} \u4E2A\u6761\u76EE`, 100);
-    },
-    count: () => count
-  };
-}
-
 // src/state.ts
 import { appendFileSync as appendFileSync2, closeSync as closeSync2, existsSync as existsSync4, lstatSync, mkdirSync as mkdirSync4, openSync as openSync2, readFileSync as readFileSync2, renameSync as renameSync2, statSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync4, writeSync } from "node:fs";
-import path7 from "node:path";
+import path6 from "node:path";
 function poolPaths(root) {
-  const meta = path7.join(root, ".pool");
+  const meta = path6.join(root, ".pool");
   return {
     root,
-    work: path7.join(root, "work"),
-    patches: path7.join(root, "patches"),
+    work: path6.join(root, "work"),
+    patches: path6.join(root, "patches"),
     meta,
-    state: path7.join(meta, "state.json"),
-    lock: path7.join(meta, "lock"),
-    cache: path7.join(meta, "cache"),
-    history: path7.join(meta, "history.jsonl")
+    state: path6.join(meta, "state.json"),
+    lock: path6.join(meta, "lock"),
+    cache: path6.join(meta, "cache"),
+    history: path6.join(meta, "history.jsonl")
   };
 }
 function slotDir(paths, value) {
   const slot = typeof value === "string" ? readState(paths).slots.find((s) => s.id === value) : value;
   if (!slot) throw new Error(`\u69FD\u4F4D ${value} \u4E0D\u5728\u72B6\u6001\u6587\u4EF6\u91CC`);
   if (!/^s\d{2,3}$/.test(slot.id)) throw new Error(`\u69FD\u4F4D\u7F16\u53F7\u4E0D\u5408\u6CD5\uFF1A${slot.id}`);
-  if (typeof slot.path !== "string" || !path7.isAbsolute(slot.path) || path7.basename(path7.normalize(slot.path)) !== slot.id || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(slot.path) || /[\u0000-\u001f]/.test(slot.path)) {
+  if (typeof slot.path !== "string" || !path6.isAbsolute(slot.path) || path6.basename(path6.normalize(slot.path)) !== slot.id || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(slot.path) || /[\u0000-\u001f]/.test(slot.path)) {
     throw new Error(`\u69FD\u4F4D ${slot.id} \u7684 path \u5FC5\u987B\u662F\u4EE5\u69FD\u4F4D\u7F16\u53F7\u7ED3\u5C3E\u7684\u672C\u673A\u7EDD\u5BF9\u76EE\u5F55`);
   }
-  return path7.normalize(slot.path);
+  return path6.normalize(slot.path);
 }
 function branchDirName(branch2) {
   return branch2.replace(/[\\/:*?"<>|\s]/g, "_");
@@ -2517,7 +2618,7 @@ function slotLinkName(slot) {
   return slot.branch || "";
 }
 function workLink(paths, name) {
-  return path7.join(paths.work, branchDirName(name));
+  return path6.join(paths.work, branchDirName(name));
 }
 function slotLink(paths, slot) {
   const name = slotLinkName(slot);
@@ -2681,7 +2782,7 @@ function nextSlotId(state, storageRoots) {
   for (let i = 1; i < 1e3; i++) {
     const id = `s${String(i).padStart(2, "0")}`;
     if (used.has(id)) continue;
-    if (storageRoots?.some((root) => entryExists(path7.join(root, id)))) continue;
+    if (storageRoots?.some((root) => entryExists(path6.join(root, id)))) continue;
     return id;
   }
   throw new Error("\u69FD\u4F4D\u53F7\u7528\u5B8C");
@@ -2713,6 +2814,123 @@ function recentBranches(paths, limit = 20) {
 // src/svn.ts
 import { existsSync as existsSync5 } from "node:fs";
 import path8 from "node:path";
+
+// shared/svn-status.ts
+import path7 from "node:path";
+function parseStatusItems(xml) {
+  const out = [];
+  const re = /<entry\b([^>]*)>([\s\S]*?)<\/entry>/g;
+  let match;
+  while (match = re.exec(xml)) {
+    const p = /\bpath="([^"]*)"/.exec(match[1])?.[1];
+    const wc = /<wc-status\b([^>]*)>([\s\S]*?)<\/wc-status>|<wc-status\b([^>]*)\/>/.exec(match[2]);
+    if (p === void 0 || !wc) continue;
+    const attrs = wc[1] ?? wc[3] ?? "";
+    const body = wc[2] ?? "";
+    const get = (name) => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+    out.push({
+      path: decodeXml(p).replace(/\\/g, "/"),
+      item: get("item") ?? "normal",
+      props: get("props") ?? "none",
+      treeConflicted: get("tree-conflicted") === "true",
+      wcLocked: get("wc-locked") === "true",
+      switched: get("switched") === "true",
+      copied: get("copied") === "true",
+      locked: /<lock>/.test(body)
+    });
+  }
+  return out;
+}
+var SvnStatusXmlStream = class {
+  buf = "";
+  items = [];
+  push(chunk) {
+    if (!chunk) return;
+    this.buf += chunk;
+    let searchFrom = 0;
+    while (true) {
+      const start = this.buf.indexOf("<entry", searchFrom);
+      if (start < 0) {
+        this.buf = this.buf.length > 6 ? this.buf.slice(this.buf.length - 6) : this.buf;
+        return;
+      }
+      const afterTag = this.buf[start + 6];
+      if (afterTag !== void 0 && !/[\s>]/.test(afterTag)) {
+        searchFrom = start + 6;
+        continue;
+      }
+      const end = this.buf.indexOf("</entry>", start);
+      if (end < 0) {
+        if (start > 0) this.buf = this.buf.slice(start);
+        return;
+      }
+      const block = this.buf.slice(start, end + 8);
+      for (const item of parseStatusItems(block)) {
+        this.items.push(item);
+      }
+      searchFrom = end + 8;
+      if (searchFrom >= this.buf.length) {
+        this.buf = "";
+        return;
+      }
+    }
+  }
+  finish() {
+    if (this.buf.includes("</entry>")) {
+      for (const item of parseStatusItems(this.buf)) {
+        this.items.push(item);
+      }
+    }
+    this.buf = "";
+    return this.items;
+  }
+};
+function relativeTo(wc, p, cwd) {
+  const resolved = Boolean(cwd) && !path7.isAbsolute(p);
+  const norm = (resolved ? path7.resolve(cwd, p) : p).replace(/\\/g, "/");
+  const root = (resolved ? path7.resolve(wc) : wc).replace(/\\/g, "/").replace(/\/+$/, "");
+  const fold = (s) => process.platform === "win32" ? s.toLowerCase() : s;
+  if (fold(norm) === fold(root)) return ".";
+  if (fold(norm).startsWith(`${fold(root)}/`)) return norm.slice(root.length + 1);
+  return norm;
+}
+function decodeXml(value) {
+  return value.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+function isSvnUpdateItemLine(line) {
+  const match = /^([ADUCGER ]{4}) (\S.*)$/.exec(line);
+  return match !== null && match[1].trim() !== "";
+}
+function createUpdateProgress(options) {
+  const intervalMs = options.intervalMs ?? 1e3;
+  const now = options.now ?? Date.now;
+  let count = 0;
+  let lastAt = -Infinity;
+  const describe = () => {
+    if (options.total > 0) {
+      return {
+        message: `\u66F4\u65B0\u6587\u4EF6 ${count}/${options.total}`,
+        percent: Math.min(99, Math.floor(count / options.total * 100))
+      };
+    }
+    return { message: `\u66F4\u65B0\u6587\u4EF6 ${count}`, percent: null };
+  };
+  return {
+    line: (line) => {
+      if (!isSvnUpdateItemLine(line)) return;
+      count += 1;
+      const at = now();
+      if (at - lastAt < intervalMs) return;
+      lastAt = at;
+      const { message, percent } = describe();
+      options.emit(message, percent);
+    },
+    finish: () => {
+      options.emit(`\u66F4\u65B0\u5B8C\u6210\uFF0C\u5171 ${count} \u4E2A\u6761\u76EE`, 100);
+    },
+    count: () => count
+  };
+}
 
 // src/sparse.ts
 var FULL_SPARSE = { root: "infinity", paths: {} };
@@ -2929,7 +3147,6 @@ async function svnInfo(ctx, target, extra = []) {
   if (result.code !== 0) return void 0;
   return parseInfoXml(result.stdout)[0];
 }
-var parseStatusXml = parseStatusItems;
 var relTo = relativeTo;
 var VERSIONED_CHANGE = /* @__PURE__ */ new Set(["modified", "added", "deleted", "replaced", "missing"]);
 function summarizeStatus(items) {
@@ -2961,13 +3178,18 @@ function summarizeStatus(items) {
   if (locks.length) problems.push(`\u6301\u6709 svn \u9501\uFF1A${list(locks)}`);
   return { versioned, unversioned, problems, incomplete, switched, wcLocked };
 }
+async function svnStatusItems(ctx, args, options = {}) {
+  const stream = new SvnStatusXmlStream();
+  await svn(ctx, args, { ...options, onLine: (line) => stream.push(line + "\n") });
+  return stream.finish();
+}
 async function svnStatus(ctx, wc, timeoutMs) {
-  const result = await svn(ctx, ["status", "--xml", wc], { timeoutMs: timeoutMs ?? Math.min(ctx.timeoutMs, 10 * 6e4) });
-  return summarizeStatus(parseStatusXml(result.stdout).map((it) => ({ ...it, path: relTo(wc, it.path, ctx.cwd) })));
+  const items = await svnStatusItems(ctx, ["status", "--xml", wc], { timeoutMs: timeoutMs ?? Math.min(ctx.timeoutMs, 10 * 6e4) });
+  return summarizeStatus(items.map((it) => ({ ...it, path: relTo(wc, it.path, ctx.cwd) })));
 }
 async function hasLocalOnlyContents(ctx, wc) {
-  const { stdout } = await svn(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(ctx.timeoutMs, 10 * 6e4) });
-  return parseStatusXml(stdout).some(({ item }) => ["unversioned", "ignored", "added", "replaced", "external"].includes(item));
+  const items = await svnStatusItems(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(ctx.timeoutMs, 10 * 6e4) });
+  return items.some(({ item }) => ["unversioned", "ignored", "added", "replaced", "external"].includes(item));
 }
 function abs(wc, rel) {
   return rel ? path8.join(wc, ...rel.split("/")) : wc;
@@ -3170,7 +3392,7 @@ function samePath(a, b) {
 }
 
 // src/cleanup.ts
-import { constants, copyFileSync as copyFileSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync6, readdirSync, realpathSync as realpathSync3, renameSync as renameSync4, rmSync as rmSync3, unlinkSync as unlinkSync4, writeFileSync as writeFileSync6 } from "node:fs";
+import { constants, copyFileSync as copyFileSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync6, mkdtempSync as mkdtempSync3, readdirSync, realpathSync as realpathSync3, renameSync as renameSync4, rmSync as rmSync3, unlinkSync as unlinkSync4, writeFileSync as writeFileSync6 } from "node:fs";
 import path10 from "node:path";
 
 // src/cleanup-policy.ts
@@ -3417,6 +3639,7 @@ function rankPlacement(paths, state, config, target, now, excluded = /* @__PURE_
     }
     return { branch: target.branch, ...target.revision === void 0 ? {} : { revision: target.revision }, selected: option, candidates: [option] };
   }
+  const vhdxMode = Boolean(config.vhdx);
   const ranked = [];
   let reason;
   for (const s of switchCandidates(state, config, target, now, excluded)) {
@@ -3428,8 +3651,9 @@ function rankPlacement(paths, state, config, target, now, excluded = /* @__PURE_
     }
     const projectSlot = isProject(s, config);
     const score = scoreSwitchSlot(s, target, projectSlot);
+    const tier = vhdxMode ? !s.branch ? -1 : projectSlot ? 2 : 1 : projectSlot ? 1 : 0;
     ranked.push({
-      tier: projectSlot ? 1 : 0,
+      tier,
       score,
       option: { mode: "switch", slot: s.id, path: wc, fromBranch: s.branch, fromCopy: s.copy, reason: score.reason }
     });
@@ -3437,10 +3661,11 @@ function rankPlacement(paths, state, config, target, now, excluded = /* @__PURE_
   if (!hasSlotLimit(config) || state.slots.length < config.maxSlots) {
     const id = nextSlotId(state);
     try {
+      const createReason = vhdxMode ? "\u65B0\u5EFA VHDX \u5DEE\u5206\u69FD\u4F4D\uFF08\u4ECE\u9690\u85CF\u6BCD\u76D8\u79D2\u5EFA\uFF09" : "\u65B0\u5EFA\u7A7A\u69FD\u4F4D\uFF08\u9700\u5168\u91CF\u68C0\u51FA\uFF09";
       ranked.push({
-        tier: 2,
-        score: { distance: Number.POSITIVE_INFINITY, revDiff: Number.POSITIVE_INFINITY, lastUsedMs: 0, reason: "\u65B0\u5EFA\u7A7A\u69FD\u4F4D\uFF08\u9700\u5168\u91CF\u68C0\u51FA\uFF09" },
-        option: { mode: "create", slot: id, path: selectSlotPath(paths, state, id, config.storage), reason: "\u65B0\u5EFA\u7A7A\u69FD\u4F4D\uFF08\u9700\u5168\u91CF\u68C0\u51FA\uFF09" }
+        tier: vhdxMode ? 0 : 2,
+        score: { distance: Number.POSITIVE_INFINITY, revDiff: Number.POSITIVE_INFINITY, lastUsedMs: 0, reason: createReason },
+        option: { mode: "create", slot: id, path: selectSlotPath(paths, state, id, config.storage), reason: createReason }
       });
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error);
@@ -3562,7 +3787,8 @@ function viewSlots(pool, state) {
     link: slot.branch ? slotLink(pool.paths, slot) : null,
     target: slot.op?.target ?? null,
     holds: holdList(slot, now),
-    variables: { ...slot.variables ?? {} }
+    variables: { ...slot.variables ?? {} },
+    vhdx: slot.vhdx ? { ...slot.vhdx } : null
   }));
 }
 function viewRetired(state) {
@@ -3577,7 +3803,8 @@ function viewRetired(state) {
       removedAt: item.removedAt,
       status: status3,
       exists: existsSync6(item.path),
-      lastError
+      lastError,
+      vhdx: item.vhdx ? { ...item.vhdx } : null
     };
   });
 }
@@ -3588,6 +3815,7 @@ function poolView(pool, state) {
     projects: pool.config.projects,
     tags: pool.config.tags,
     storage: pool.config.storage,
+    vhdx: pool.config.vhdx ?? null,
     variables: { ...pool.config.variables },
     slots: viewSlots(pool, state),
     retired: viewRetired(state)
@@ -4749,7 +4977,8 @@ async function removeSlot(pool, slotId) {
       path: wc,
       branch: slot.branch || "",
       removedAt: pool.now().toISOString(),
-      status: "kept"
+      status: "kept",
+      ...slot.vhdx ? { vhdx: { ...slot.vhdx } } : {}
     };
     state.retired = [...state.retired ?? [], retired];
     return `\u5DF2\u6807\u8BB0\u5220\u9664\u5E76\u5C06 ${slotId} \u5254\u9664\u51FA\u6C60\uFF08\u539F\u76EE\u5F55 ${wc} \u4FDD\u7559\u4E0D\u52A8\uFF0C\u4E0D\u518D\u7531\u6C60\u7BA1\u7406\uFF09`;
@@ -4780,7 +5009,8 @@ async function restoreRetiredSlot(pool, slotId) {
       branch: entry.branch || "",
       url: "",
       phase: "ready",
-      variables: {}
+      variables: {},
+      ...entry.vhdx ? { vhdx: { ...entry.vhdx } } : {}
     };
     state.slots.push(restored);
     return `\u5DF2\u5C06 ${slotId}\uFF08${entry.path}\uFF09\u6062\u590D\u56DE\u6C60`;
@@ -4833,8 +5063,98 @@ async function beginPurgeRetired(pool, slotId, ownerPid) {
     entry.status = "purging";
     entry.purgePid = ownerPid;
     delete entry.lastError;
-    return { id: entry.id, path: safePath, branch: entry.branch || "" };
+    return { id: entry.id, path: safePath, branch: entry.branch || "", vhdx: entry.vhdx ? { ...entry.vhdx } : null };
   });
+}
+async function bindSlotVhdx(pool, slotId, meta) {
+  return mutate(pool.paths, (state) => {
+    const slot = state.slots.find((s) => s.id === slotId);
+    if (!slot) throw new Error(`\u69FD\u4F4D ${slotId} \u4E0D\u5B58\u5728`);
+    if (meta === null) {
+      delete slot.vhdx;
+      return `\u69FD\u4F4D ${slotId} \u5DF2\u6E05\u9664 VHDX \u5B50\u76D8\u7ED1\u5B9A`;
+    }
+    if (!meta.base.trim() || !meta.child.trim() || !meta.vhdxPath.trim()) {
+      throw new Error("VHDX \u5143\u4FE1\u606F\u7F3A\u5C11 base / child / vhdxPath");
+    }
+    if (!Number.isInteger(meta.blockSizeMB) || meta.blockSizeMB < 1 || meta.blockSizeMB > 256) {
+      throw new Error(`VHDX blockSizeMB \u4E0D\u5408\u6CD5\uFF1A${meta.blockSizeMB}`);
+    }
+    slot.vhdx = {
+      base: meta.base.trim(),
+      child: meta.child.trim(),
+      vhdxPath: meta.vhdxPath.trim(),
+      blockSizeMB: meta.blockSizeMB
+    };
+    return `\u69FD\u4F4D ${slotId} \u5DF2\u7ED1\u5B9A VHDX \u5B50\u76D8 ${slot.vhdx.base}/${slot.vhdx.child}\uFF08${slot.vhdx.blockSizeMB}MB\uFF09`;
+  });
+}
+function isUnderDir(filePath, dirPath) {
+  const rel = path14.relative(path14.resolve(dirPath), path14.resolve(filePath));
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path14.sep}`) && !path14.isAbsolute(rel);
+}
+async function setVhdxConfig(pool, next) {
+  const release2 = await acquireLock(pool.paths.lock);
+  try {
+    const current = loadConfig(pool.root);
+    const state = readState(pool.paths);
+    const bound = [
+      ...state.slots.filter((s) => s.vhdx).map((s) => ({ id: s.id, vhdxPath: s.vhdx.vhdxPath })),
+      ...(state.retired ?? []).filter((r) => r.vhdx).map((r) => ({ id: r.id, vhdxPath: r.vhdx.vhdxPath }))
+    ];
+    if (next === null) {
+      if (bound.length > 0) {
+        throw new Error(`\u4ECD\u6709 ${bound.length} \u4E2A\u69FD\u4F4D\u7ED1\u5B9A\u5728\u5DEE\u5206 VHDX \u4E0A\uFF08${bound.map((b) => b.id).join("\u3001")}\uFF09\uFF0C\u8BF7\u5148\u8F6C\u56DE\u7269\u7406\u76EE\u5F55\u6216\u6E05\u7406\u540E\u518D\u5173\u95ED [vhdx]`);
+      }
+      pool.config = saveVhdxConfig(pool.root, null);
+      return "\u5DF2\u5173\u95ED\u5DE5\u7A0B\u6C60 [vhdx] \u914D\u7F6E\uFF08\u78C1\u76D8\u4E0A\u5DF2\u6709\u6BCD\u76D8\u6587\u4EF6\u4FDD\u7559\u4E0D\u52A8\uFF09";
+    }
+    const deduped = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of next.storeRoots) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      if (!path14.isAbsolute(trimmed) || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(trimmed)) {
+        throw new Error(`\u6BCD\u76D8\u76EE\u5F55\u5E94\u4E3A\u672C\u673A\u7EDD\u5BF9\u8DEF\u5F84\uFF1A${trimmed}`);
+      }
+      const norm = path14.normalize(trimmed).replace(/[\\/]+$/, "");
+      const k = pathKey(norm);
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(norm);
+      }
+    }
+    if (deduped.length === 0) {
+      throw new Error("\u81F3\u5C11\u9700\u8981\u914D\u7F6E\u4E00\u4E2A VHDX \u6BCD\u76D8\u76EE\u5F55");
+    }
+    const prevRoots = current.vhdx?.storeRoots ?? (current.vhdx ? [current.vhdx.storeRoot] : []);
+    for (const prev of prevRoots) {
+      const stillPresent = deduped.some((r) => pathKey(r) === pathKey(prev));
+      if (!stillPresent) {
+        const using = bound.filter((b) => isUnderDir(b.vhdxPath, prev));
+        if (using.length > 0) {
+          throw new Error(`\u6BCD\u76D8\u76EE\u5F55 ${prev} \u4E0B\u4ECD\u6709\u69FD\u4F4D\u7ED1\u5B9A\uFF08${using.map((b) => b.id).join("\u3001")}\uFF09\uFF0C\u4E0D\u80FD\u79FB\u9664`);
+        }
+      }
+    }
+    if (next.createDirs !== false) {
+      for (const dir of deduped) {
+        ensureStorageDir(dir, true);
+      }
+    }
+    const cfg = {
+      storeRoot: deduped[0],
+      storeRoots: deduped,
+      baseBlockSizeMB: next.baseBlockSizeMB ?? current.vhdx?.baseBlockSizeMB ?? 4,
+      childBlockSizeMB: next.childBlockSizeMB ?? current.vhdx?.childBlockSizeMB ?? 1,
+      defaultBaseSizeGB: next.defaultBaseSizeGB ?? current.vhdx?.defaultBaseSizeGB ?? 1400,
+      maintRoot: path14.join(deduped[0], ".maint")
+    };
+    pool.config = saveVhdxConfig(pool.root, cfg);
+    return `\u5DF2\u66F4\u65B0 [vhdx] \u914D\u7F6E\uFF08${deduped.length} \u4E2A\u6BCD\u76D8\u76EE\u5F55\uFF0C\u6BCD\u76D8\u5757 ${cfg.baseBlockSizeMB}MB\uFF0C\u5B50\u76D8\u5757 ${cfg.childBlockSizeMB}MB\uFF0C\u9ED8\u8BA4\u4E0A\u9650 ${cfg.defaultBaseSizeGB} GiB\uFF09`;
+  } finally {
+    release2();
+  }
 }
 async function finishPurgeRetired(pool, slotId, ok, errorMessage) {
   return mutate(pool.paths, (state) => {
@@ -5121,6 +5441,18 @@ async function run(toolId, rawParams, ctx) {
       const summary = toolId === "slot-add" ? await addSlot(pool) : toolId === "slot-remove" ? await removeSlot(pool, slot) : toolId === "slot-restore" ? await restoreRetiredSlot(pool, slot) : toolId === "slot-forget" ? await forgetRetiredSlot(pool, slot) : await editSlotVariables(pool, slot, parseVars(typeof params.vars === "string" ? params.vars : ""));
       return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
     }
+    case "slot-bind-vhdx": {
+      const pool = openPool(ctx);
+      const slot = String(params.slot ?? "");
+      assertSlotId(slot);
+      const summary = params.clear === true ? await bindSlotVhdx(pool, slot, null) : await bindSlotVhdx(pool, slot, {
+        base: String(params.base ?? ""),
+        child: String(params.child ?? ""),
+        vhdxPath: String(params.vhdxPath ?? ""),
+        blockSizeMB: Number(params.blockSizeMb ?? 1)
+      });
+      return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
+    }
     case "slot-purge-begin": {
       const pool = openPool(ctx);
       const slot = String(params.slot ?? "");
@@ -5137,6 +5469,32 @@ async function run(toolId, rawParams, ctx) {
       const ok = params.ok === true;
       const err = typeof params.error === "string" ? params.error : void 0;
       const summary = await finishPurgeRetired(pool, slot, ok, err);
+      return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
+    }
+    case "vhdx-config-set": {
+      const pool = openPool(ctx);
+      if (params.clear === true) {
+        const summary2 = await setVhdxConfig(pool, null);
+        return { detail: summary2, code: 0, summary: summary2, pool: poolView(pool, readState(pool.paths)) };
+      }
+      const rawRoots = typeof params.storeRoots === "string" ? params.storeRoots : "[]";
+      let storeRoots;
+      try {
+        const parsed = JSON.parse(rawRoots);
+        if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string")) {
+          throw new Error("\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4");
+        }
+        storeRoots = parsed;
+      } catch {
+        throw new UsageError("--store-roots \u987B\u4E3A JSON \u5B57\u7B26\u4E32\u6570\u7EC4");
+      }
+      const summary = await setVhdxConfig(pool, {
+        storeRoots,
+        baseBlockSizeMB: params.baseBlockSizeMb === void 0 ? void 0 : Number(params.baseBlockSizeMb),
+        childBlockSizeMB: params.childBlockSizeMb === void 0 ? void 0 : Number(params.childBlockSizeMb),
+        defaultBaseSizeGB: params.defaultBaseSizeGb === void 0 ? void 0 : Number(params.defaultBaseSizeGb),
+        createDirs: params.createDirs !== false
+      });
       return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
     }
     case "storage-add":

@@ -14,6 +14,7 @@ hold is involved, and the Launcher never updates or releases them.
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import vhdx as vhdx_mod
 from .runtime import CANCEL_EVENT, CHILD_ENV, POOL_ENGINE, SVN_WORKCOPY, ToolContext, ToolError, run
 
 TOOL_IDS = {"schedule-run"}
@@ -368,6 +370,897 @@ def _run_post_mount_hooks(
     return summaries
 
 
+def _pool_vhdx_config(p_root: str | Path) -> dict | None:
+    toml_file = Path(p_root) / "pool.toml"
+    if not toml_file.is_file():
+        return None
+    try:
+        data = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    raw = data.get("vhdx")
+    if not isinstance(raw, dict):
+        return None
+    collected: list[str] = []
+    seen: set[str] = set()
+    raw_roots = raw.get("storeRoots")
+    if isinstance(raw_roots, list):
+        for item in raw_roots:
+            s = str(item or "").strip()
+            if s:
+                norm = os.path.normpath(s).rstrip("\\/")
+                k = os.path.normcase(norm)
+                if k not in seen:
+                    seen.add(k)
+                    collected.append(norm)
+    single = str(raw.get("storeRoot") or "").strip()
+    if single:
+        norm = os.path.normpath(single).rstrip("\\/")
+        k = os.path.normcase(norm)
+        if k not in seen:
+            seen.add(k)
+            collected.append(norm)
+    if not collected:
+        return None
+    store_root = collected[0]
+    return {
+        "storeRoot": store_root,
+        "storeRoots": collected,
+        "baseBlockSizeMB": int(raw.get("baseBlockSizeMB") or vhdx_mod.DEFAULT_BASE_BLOCK_SIZE_MB),
+        "childBlockSizeMB": int(raw.get("childBlockSizeMB") or vhdx_mod.DEFAULT_CHILD_BLOCK_SIZE_MB),
+        "defaultBaseSizeGB": int(raw.get("defaultBaseSizeGB") or 1400),
+        "maintRoot": os.path.normpath(str(raw.get("maintRoot") or os.path.join(store_root, ".maint"))),
+    }
+
+
+def _vhdx_base_store(
+    vhdx_cfg: dict | None,
+    branch: str,
+    link_name: str = "",
+    *,
+    allow_pattern: bool = False,
+) -> tuple[str, Path] | tuple[None, None]:
+    if not vhdx_cfg:
+        return None, None
+    store_roots = [Path(r) for r in (vhdx_cfg.get("storeRoots") or [vhdx_cfg["storeRoot"]]) if r]
+    existing_roots = [r for r in store_roots if r.is_dir()]
+    if not existing_roots:
+        return None, None
+
+    candidates: list[str] = []
+    for raw in (branch, link_name):
+        cleaned = branch_dir_name(str(raw or "").strip()) if str(raw or "").strip() else ""
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    # Tier 1a: exact directory key match
+    for store_root in existing_roots:
+        for key in candidates:
+            cand = store_root / key
+            if (cand / vhdx_mod.MANIFEST_NAME).is_file():
+                try:
+                    m = vhdx_mod.load_manifest(cand)
+                    if m.get("base") and os.path.exists(str(m["base"])):
+                        return key, cand
+                except vhdx_mod.VhdxError:
+                    continue
+
+    # Tier 1b: exact manifest["branch"] match
+    branch_clean = str(branch or "").strip()
+    if branch_clean:
+        branch_norm = branch_dir_name(branch_clean)
+        for store_root in existing_roots:
+            for cand in sorted(store_root.iterdir(), key=lambda p: p.name.lower()):
+                if not cand.is_dir() or cand.name.startswith("."):
+                    continue
+                if not (cand / vhdx_mod.MANIFEST_NAME).is_file():
+                    continue
+                try:
+                    m = vhdx_mod.load_manifest(cand)
+                except vhdx_mod.VhdxError:
+                    continue
+                m_branch = str(m.get("branch") or "").strip()
+                if not m_branch:
+                    continue
+                if (m_branch == branch_clean or branch_dir_name(m_branch) == branch_norm) and m.get("base") and os.path.exists(str(m["base"])):
+                    return cand.name, cand
+
+    # Tier 2: affinity matchPatterns (ONLY when explicitly allowed, e.g. new child slot creation)
+    if allow_pattern and branch_clean:
+        branch_low = branch_clean.lower()
+        for store_root in existing_roots:
+            for cand in sorted(store_root.iterdir(), key=lambda p: p.name.lower()):
+                if not cand.is_dir() or cand.name.startswith("."):
+                    continue
+                if not (cand / vhdx_mod.MANIFEST_NAME).is_file():
+                    continue
+                try:
+                    m = vhdx_mod.load_manifest(cand)
+                except vhdx_mod.VhdxError:
+                    continue
+                patterns = m.get("matchPatterns") or []
+                if not isinstance(patterns, list) or not patterns:
+                    continue
+                if m.get("base") and os.path.exists(str(m["base"])):
+                    for pat in patterns:
+                        pat_s = str(pat or "").strip().lower()
+                        if pat_s and fnmatch.fnmatchcase(branch_low, pat_s):
+                            return cand.name, cand
+    return None, None
+
+
+def _is_path_strictly_under(child: Path, parent: Path) -> bool:
+    try:
+        rel = os.path.relpath(os.path.abspath(str(child)), os.path.abspath(str(parent)))
+    except ValueError:
+        return False
+    return rel not in (".", "..") and not rel.startswith(".." + os.sep) and not os.path.isabs(rel)
+
+
+def _vhdx_base_store_by_key(vhdx_cfg: dict | None, base_key: str, store_dir: str = "") -> Path | None:
+    if not vhdx_cfg or not base_key:
+        return None
+    if "/" in base_key or "\\" in base_key or ".." in base_key or base_key.startswith("."):
+        return None
+    roots = [Path(r) for r in (vhdx_cfg.get("storeRoots") or [vhdx_cfg["storeRoot"]]) if r]
+    if store_dir:
+        cand = Path(os.path.normpath(store_dir))
+        if (
+            cand.name == base_key
+            and any(_is_path_strictly_under(cand, r) for r in roots)
+            and (cand / vhdx_mod.MANIFEST_NAME).is_file()
+        ):
+            return cand
+    for r in roots:
+        cand = r / base_key
+        if (cand / vhdx_mod.MANIFEST_NAME).is_file():
+            return cand
+    return None
+
+
+def _vhdx_root_stats(store_roots: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sr in store_roots:
+        p = Path(sr)
+        exists = p.is_dir()
+        anchor = p if exists else p.parent
+        total_gib = free_gib = used_gib = None
+        while not anchor.exists() and anchor.parent != anchor:
+            anchor = anchor.parent
+        if anchor.exists():
+            try:
+                du = shutil.disk_usage(anchor)
+                total_gib = round(du.total / (1024 ** 3), 1)
+                free_gib = round(du.free / (1024 ** 3), 1)
+                used_gib = round((du.total - du.free) / (1024 ** 3), 1)
+            except OSError:
+                pass
+        out.append({
+            "path": sr,
+            "exists": exists,
+            "totalGiB": total_gib,
+            "usedGiB": used_gib,
+            "freeGiB": free_gib,
+        })
+    return out
+
+
+def _estimate_dir_bytes(path: Path) -> int:
+    total = 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _check_dir_occupants(ctx: ToolContext, target: Path) -> list[dict[str, Any]]:
+    if os.name != "nt" or not target.exists():
+        return []
+    script = POOL_ENGINE.parent / "scripts" / "list-occupants.ps1"
+    if not script.is_file():
+        return []
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Target", str(target)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=0x08000000,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        my_pid = os.getpid()
+        parent_pid = os.getppid()
+        return [
+            p for p in parsed
+            if isinstance(p, dict) and p.get("pid") not in (my_pid, parent_pid)
+        ]
+    except Exception:
+        return []
+
+
+def _parse_match_patterns(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        items = [str(x or "").strip() for x in raw]
+    elif isinstance(raw, str):
+        items = [s.strip() for s in re.split(r"[,;\r\n]+", raw)]
+    else:
+        items = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        if it and it.lower() not in seen:
+            seen.add(it.lower())
+            out.append(it)
+    return out
+
+
+def _is_existing_vcs_dir(path_str: str) -> bool:
+    if not path_str:
+        return False
+    p = Path(path_str)
+    if not p.is_dir():
+        return False
+    return (p / ".svn").is_dir() or (p / ".git").exists()
+
+
+def _slot_is_ephemeral_clean(ctx: ToolContext, slot: dict, occupied_slot_ids: set[str]) -> bool:
+    slot_id = str(slot.get("id") or "")
+    if not slot_id or slot_id in occupied_slot_ids:
+        return False
+    if slot.get("copy"):
+        return False
+    if hold_ids(slot):
+        return False
+    if lease_active(slot.get("lease")):
+        return False
+    if slot.get("phase") != "ready" or slot.get("state") not in ("idle", None):
+        return False
+    path_str = str(slot.get("path") or "")
+    if not path_str or not Path(path_str).is_dir():
+        return True
+    dirty = status_dirty(ctx, Path(path_str))
+    return dirty is False
+
+
+def vhdx_reconcile_mounts(ctx: ToolContext, settings: dict) -> dict:
+    remounted: list[dict] = []
+    errors: list[dict] = []
+    if os.name != "nt":
+        return {"summary": "非 Windows 平台跳过 VHDX 重挂", "remounted": [], "errors": []}
+    roots: list[str] = []
+    seen_roots: set[str] = set()
+    for pool in settings.get("pools") or []:
+        p_root = str(pool.get("root") or "").strip()
+        if not p_root:
+            continue
+        vhdx_cfg = _pool_vhdx_config(p_root)
+        if not vhdx_cfg:
+            continue
+        for sr in vhdx_cfg.get("storeRoots") or [vhdx_cfg["storeRoot"]]:
+            sr_key = os.path.normcase(sr)
+            if sr_key not in seen_roots:
+                seen_roots.add(sr_key)
+                roots.append(sr)
+    if roots:
+        try:
+            res = vhdx_mod.reconcile_mounts(roots)
+            remounted.extend(res.get("remounted") or [])
+            errors.extend(res.get("errors") or [])
+        except Exception as exc:
+            errors.append({"storeRoots": roots, "error": str(exc)})
+    summary = f"VHDX 自动重挂完成：恢复 {len(remounted)} 个子盘" + (f"，错误 {len(errors)} 个" if errors else "")
+    return {"summary": summary, "remounted": remounted, "errors": errors}
+
+
+def vhdx_slot_reset(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    slot_id = str(request.get("slot") or "").strip()
+    if not p_root or not slot_id:
+        raise ToolError("缺少 poolRoot 或 slot", exit_code=64)
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    view = pool_status(ctx, settings, p_root)
+    slot = next((s for s in view.get("slots") or [] if s.get("id") == slot_id), None)
+    if not slot:
+        raise ToolError(f"槽位 {slot_id} 不存在", exit_code=20)
+    if hold_ids(slot) or lease_active(slot.get("lease")) or slot.get("state") in ("switching", "retiring", "interrupted"):
+        raise ToolError(f"槽位 {slot_id} 当前被占用或受保护，无法重置子盘", exit_code=21)
+    vmeta = slot.get("vhdx")
+    if not isinstance(vmeta, dict):
+        raise ToolError(f"槽位 {slot_id} 不是 VHDX 子盘槽位", exit_code=64)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, str(vmeta.get("base") or ""))
+    if not base_store:
+        raise ToolError(f"找不到隐藏母盘 {vmeta.get('base')}", exit_code=20)
+    prev_bs = int(vmeta.get("blockSizeMB") or vhdx_cfg["childBlockSizeMB"])
+    req_bs = request.get("blockSizeMB")
+    child_bs = int(req_bs) if req_bs is not None else prev_bs
+    if child_bs < 1 or child_bs > 256 or (child_bs & (child_bs - 1)) != 0:
+        raise ToolError(f"子盘块大小不合法：{child_bs}（应为 1..256 的 2 的幂）", exit_code=64)
+    try:
+        res = vhdx_mod.reset_child(
+            base_store,
+            str(vmeta.get("child") or slot_id),
+            mount=str(slot.get("path") or ""),
+            block_size_mb=child_bs,
+        )
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    if child_bs != prev_bs:
+        pool_run(ctx, settings, p_root, "slot-bind-vhdx", [
+            "--slot", slot_id,
+            "--base", str(vmeta.get("base") or ""),
+            "--child", str(vmeta.get("child") or slot_id),
+            "--vhdx-path", str(res.get("vhdx") or vmeta.get("vhdxPath") or ""),
+            "--block-size-mb", str(child_bs),
+        ])
+    return {"summary": f"已重置 VHDX 子盘 {slot_id}（{res.get('createMethod')}，{res.get('elapsedMs')}ms）", "reset": res}
+
+
+def vhdx_slot_audit(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    slot_id = str(request.get("slot") or "").strip()
+    if not p_root or not slot_id:
+        raise ToolError("缺少 poolRoot 或 slot", exit_code=64)
+    view = pool_status(ctx, settings, p_root)
+    slot = next((s for s in view.get("slots") or [] if s.get("id") == slot_id), None)
+    if not slot:
+        raise ToolError(f"槽位 {slot_id} 不存在", exit_code=20)
+    vmeta = slot.get("vhdx")
+    if not isinstance(vmeta, dict):
+        raise ToolError(f"槽位 {slot_id} 不是 VHDX 子盘槽位", exit_code=64)
+    try:
+        audit = vhdx_mod.audit_space(
+            str(vmeta.get("vhdxPath") or ""),
+            mount_path=str(slot.get("path") or ""),
+            top_n=int(request.get("top") or 15),
+            skip_file_map=bool(request.get("skipFileMap", True)),
+        )
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    return {"summary": f"完成 {slot_id} VHDX 空间审计（{audit['batSummary']['fileSizeGB']} GiB）", "audit": audit}
+
+
+def vhdx_base_list(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    vhdx_cfg = _pool_vhdx_config(p_root) if p_root else None
+    if not vhdx_cfg:
+        return {"summary": "该工程池未启用 [vhdx]", "config": None, "roots": [], "bases": [], "nextBaseKey": "b01"}
+    store_roots = vhdx_cfg.get("storeRoots") or [vhdx_cfg["storeRoot"]]
+    bases = vhdx_mod.list_bases(store_roots)
+    roots = _vhdx_root_stats(store_roots)
+    return {
+        "summary": f"共 {len(bases)} 个隐藏母盘",
+        "config": vhdx_cfg,
+        "roots": roots,
+        "bases": bases,
+        "nextBaseKey": vhdx_mod.next_base_key(store_roots),
+    }
+
+
+def vhdx_base_update_meta(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    base_key = str(request.get("baseKey") or "").strip()
+    store_dir = str(request.get("storeDir") or "").strip()
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key, store_dir)
+    if not base_store:
+        raise ToolError(f"隐藏母盘不存在：{base_key}", exit_code=20)
+    branch = request.get("branch")
+    patterns = _parse_match_patterns(request.get("matchPatterns")) if "matchPatterns" in request else None
+    display_label = request.get("label")
+    tags = _parse_match_patterns(request.get("tags")) if "tags" in request else None
+    note = request.get("note")
+    try:
+        res = vhdx_mod.update_base_meta(
+            base_store,
+            branch=str(branch).strip() if branch is not None else None,
+            match_patterns=patterns,
+            label=str(display_label).strip() if display_label is not None else None,
+            tags=tags,
+            note=str(note).strip() if note is not None else None,
+        )
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    shown = res.get("label") or base_key
+    return {"summary": f"已更新母盘 {shown}（{base_key}）信息与路由规则（branch={res['branch'] or '无'}，亲缘 {len(res['matchPatterns'])} 条）", "meta": res}
+
+
+def vhdx_base_delete(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    base_key = str(request.get("baseKey") or "").strip()
+    store_dir = str(request.get("storeDir") or "").strip()
+    confirm = str(request.get("confirmBaseKey") or "").strip()
+    if not base_key or confirm != base_key:
+        raise ToolError(f"二次确认未通过：请输入准确的母盘名称 {base_key}", exit_code=64)
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key, store_dir)
+    if not base_store:
+        raise ToolError(f"隐藏母盘不存在：{base_key}", exit_code=20)
+    view = pool_status(ctx, settings, p_root)
+    bound_slots = [
+        str(s["id"])
+        for s in (list(view.get("slots") or []) + list(view.get("retired") or []))
+        if isinstance(s.get("vhdx"), dict) and s["vhdx"].get("base") == base_key
+    ]
+    if bound_slots:
+        raise ToolError(f"仍有槽位绑定在母盘 {base_key} 上（{', '.join(bound_slots)}），禁止删除", exit_code=21)
+    try:
+        res = vhdx_mod.delete_base(base_store)
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    return {"summary": f"已删除隐藏母盘 {base_key}", "deleted": res}
+
+
+def vhdx_child_destroy(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    base_key = str(request.get("baseKey") or "").strip()
+    store_dir = str(request.get("storeDir") or "").strip()
+    child_name = str(request.get("child") or "").strip()
+    confirm = str(request.get("confirmChild") or "").strip()
+    if not child_name or confirm != child_name:
+        raise ToolError(f"二次确认未通过：请输入准确的子盘名称 {child_name}", exit_code=64)
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key, store_dir)
+    if not base_store:
+        raise ToolError(f"隐藏母盘不存在：{base_key}", exit_code=20)
+    view = pool_status(ctx, settings, p_root)
+    for s in list(view.get("slots") or []) + list(view.get("retired") or []):
+        vm = s.get("vhdx")
+        if isinstance(vm, dict) and vm.get("base") == base_key and vm.get("child") == child_name:
+            raise ToolError(f"子盘 {child_name} 正绑定到池槽位 {s.get('id')}，请通过槽位管理转回物理目录或清理", exit_code=21)
+    m = vhdx_mod.load_manifest(base_store)
+    ch = (m.get("children") or {}).get(child_name)
+    mount_path = str(ch.get("mount") or "") if isinstance(ch, dict) else ""
+    try:
+        res = vhdx_mod.destroy_child(base_store, child_name, force_unmount=True)
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    if mount_path and os.path.lexists(mount_path):
+        try:
+            Path(mount_path).rmdir()
+        except OSError:
+            pass
+    return {"summary": f"已卸载并销毁外部子盘 {base_key}/{child_name}", "destroyed": res}
+
+
+def vhdx_base_compact(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    base_key = str(request.get("baseKey") or "").strip()
+    store_dir = str(request.get("storeDir") or "").strip()
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key, store_dir)
+    if not base_store:
+        raise ToolError(f"隐藏母盘不存在：{base_key}", exit_code=20)
+    try:
+        res = vhdx_mod.compact_chain(base_store)
+    except vhdx_mod.VhdxError as exc:
+        raise ToolError(exc.message, exit_code=exc.exit_code or 30, code=exc.code) from exc
+    return {"summary": f"隐藏母盘 {base_key} 增量链合并完成", "compact": res}
+
+
+def vhdx_convert_slot(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    slot_id = str(request.get("slot") or "").strip()
+    if not p_root or not slot_id:
+        raise ToolError("缺少 poolRoot 或 slot", exit_code=64)
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    view = pool_status(ctx, settings, p_root)
+    slot = next((s for s in view.get("slots") or [] if s.get("id") == slot_id), None)
+    if not slot:
+        raise ToolError(f"槽位 {slot_id} 不存在", exit_code=20)
+    if slot.get("vhdx"):
+        raise ToolError(f"槽位 {slot_id} 已经是差分 VHDX 子盘（坚持扁平两层模型，不允许子盘再转母盘）", exit_code=21)
+    if slot.get("phase") != "ready":
+        raise ToolError(f"槽位 {slot_id} 未就绪（phase={slot.get('phase')}），暂不可转换", exit_code=21)
+    if hold_ids(slot) or lease_active(slot.get("lease")) or slot.get("state") in ("switching", "retiring", "interrupted"):
+        raise ToolError(f"槽位 {slot_id} 当前被占用或受保护，无法转换", exit_code=21)
+    slot_path_str = str(slot.get("path") or "").strip()
+    slot_path = Path(slot_path_str)
+    if not slot_path.is_dir():
+        raise ToolError(f"槽位物理目录不存在：{slot_path_str}", exit_code=20)
+
+    occupants = _check_dir_occupants(ctx, slot_path)
+    if occupants:
+        desc = "、".join(f"{o.get('name')}({o.get('pid')})" for o in occupants[:5])
+        raise ToolError(f"槽位目录正在被以下进程占用：{desc}，请先关闭后再转换", exit_code=21)
+
+    existing_base_key = str(request.get("existingBaseKey") or "").strip()
+    child_bs = int(request.get("childBlockSizeMB") or vhdx_cfg["childBlockSizeMB"])
+    cleanup_backup = request.get("cleanupBackup") is not False
+    branch = str(request.get("branch") if request.get("branch") is not None else (slot.get("branch") or "")).strip()
+    match_patterns = _parse_match_patterns(request.get("matchPatterns"))
+    base_branch = branch
+
+    if existing_base_key:
+        base_key = existing_base_key
+        base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key, str(request.get("storeDir") or ""))
+        if not base_store:
+            raise ToolError(f"找不到已有隐藏母盘：{base_key}", exit_code=20)
+        try:
+            bm = vhdx_mod.load_manifest(base_store)
+            base_branch = str(bm.get("branch") or "")
+        except vhdx_mod.VhdxError:
+            base_branch = ""
+    else:
+        allowed_roots = [os.path.normpath(r).rstrip("\\/") for r in (vhdx_cfg.get("storeRoots") or [vhdx_cfg["storeRoot"]])]
+        base_key = str(request.get("baseKey") or "").strip() or vhdx_mod.next_base_key(allowed_roots)
+        if not vhdx_mod.NAME_RE.match(base_key):
+            raise ToolError(f"母盘键名不合法：{base_key}（仅限字母/数字/_/-，最长 64 字符）", exit_code=64)
+        display_label = str(request.get("label") or "").strip()
+        tags = _parse_match_patterns(request.get("tags"))
+        note = str(request.get("note") or "").strip()
+        target_root_raw = str(request.get("storeRoot") or allowed_roots[0]).strip()
+        target_root = os.path.normpath(target_root_raw).rstrip("\\/")
+        if not any(os.path.normcase(target_root) == os.path.normcase(r) for r in allowed_roots):
+            raise ToolError(f"目标母盘目录不在 pool.toml 的 [vhdx].storeRoots 内：{target_root}", exit_code=64)
+        Path(target_root).mkdir(parents=True, exist_ok=True)
+        base_store = Path(target_root) / base_key
+        if (base_store / "base.vhdx").exists():
+            raise ToolError(f"母盘已存在：{base_store / 'base.vhdx'}，如需复用请改选「切为已有母盘子盘」", exit_code=21)
+        size_gb = int(request.get("sizeGB") or vhdx_cfg.get("defaultBaseSizeGB") or 1400)
+        base_bs = int(request.get("baseBlockSizeMB") or vhdx_cfg["baseBlockSizeMB"])
+        allow_dirty = bool(request.get("allowDirty", False))
+
+        ctx.progress(f"正在估算源目录 {slot_path} 体积并检查目标盘 {target_root} 空间…")
+        needed_bytes = _estimate_dir_bytes(slot_path)
+        reserve_bytes = 50 * (1024 ** 3)
+        free_bytes = shutil.disk_usage(target_root).free
+        if free_bytes < needed_bytes + reserve_bytes:
+            need_gb = (needed_bytes + reserve_bytes) / (1024 ** 3)
+            free_gb = free_bytes / (1024 ** 3)
+            raise ToolError(
+                f"目标母盘目录所在磁盘空间不足：可用 {free_gb:.1f} GiB，预计至少需要 {need_gb:.1f} GiB（含 50 GiB 安全余量）",
+                exit_code=28,
+            )
+
+    ident = {"poolRoot": p_root, "branch": str(slot.get("branch") or ""), **({"copyId": slot["copy"]} if slot.get("copy") else {})}
+    hold_id = operation_hold({"id": f"vhdx-convert:{slot_id}"})
+    held = False
+    if ident["branch"]:
+        try:
+            pool_call(ctx, settings, ident, "hold", hold_options(hold_id, slot_path, "FiLauncher 转换 VHDX 母盘", owner_pid=os.getpid()))
+            held = True
+        except ToolError:
+            held = False
+    try:
+        if not existing_base_key:
+            ctx.progress(f"开始将 {slot_id}（{slot_path}）封装为隐藏母盘 {base_key}…")
+            vhdx_mod.init_base(
+                base_store,
+                str(slot_path),
+                size_gb=size_gb,
+                block_size_mb=base_bs,
+                allow_dirty=allow_dirty,
+                branch=branch,
+                match_patterns=match_patterns,
+                display_label=display_label,
+                tags=tags,
+                note=note,
+                progress_cb=ctx.progress,
+                cancel_event=CANCEL_EVENT,
+            )
+            ctx.log(f"已创建隐藏母盘 {base_key}：{base_store}")
+
+        backup_path = slot_path.parent / f"{slot_path.name}-pre-vhdx-backup"
+        if backup_path.exists():
+            raise ToolError(
+                f"母盘已就绪，但备份目标目录已存在：{backup_path}。请先处理后使用「切为已有母盘子盘」续接",
+                exit_code=21,
+            )
+        ctx.progress(f"正在切换槽位 {slot_id} 为 {child_bs}MB 差分 VHDX 子盘…")
+        try:
+            os.rename(slot_path, backup_path)
+        except OSError as exc:
+            raise ToolError(
+                f"隐藏母盘已准备完成，但重命名原槽位目录失败（可能被其他程序占用）：{exc}。关闭占用后可改用「切为已有母盘子盘」续接",
+                exit_code=21,
+            ) from exc
+        try:
+            child_res = vhdx_mod.create_child(
+                base_store,
+                name=slot_id,
+                mount=str(slot_path),
+                note=f"slot:{slot_id} branch:{slot.get('branch') or ''}",
+                block_size_mb=child_bs,
+            )
+            pool_run(ctx, settings, p_root, "slot-bind-vhdx", [
+                "--slot", slot_id,
+                "--base", base_key,
+                "--child", slot_id,
+                "--vhdx-path", str(child_res["vhdx"]),
+                "--block-size-mb", str(child_bs),
+            ])
+        except Exception:
+            if not slot_path.exists() and backup_path.exists():
+                try:
+                    os.rename(backup_path, slot_path)
+                except OSError:
+                    pass
+            raise
+
+        slot_branch = str(slot.get("branch") or "").strip()
+        if existing_base_key and slot_branch and base_branch and slot_branch != base_branch:
+            ctx.progress(f"子盘已挂载，正在增量切换至分支 {slot_branch}…")
+            pool_cfg = next((p for p in settings.get("pools") or [] if os.path.normcase(str(p.get("root") or "")) == os.path.normcase(p_root)), None)
+            _run_pool_prepare_hook(
+                ctx, settings, {"poolRoot": p_root, "branch": slot_branch},
+                pool_cfg, view, slot, slot_path,
+                workcopy_type=_infer_workcopy_type(pool_cfg, _read_pool_toml_tags(p_root), str(slot_path)),
+            )
+
+        cleaned_msg = ""
+        if cleanup_backup and backup_path.exists():
+            ctx.progress(f"正在后台清理旧物理备份 {backup_path}…")
+            rep = safe_purge_directory(ctx, backup_path, cancel_event=CANCEL_EVENT)
+            cleaned_msg = f"，已清理旧备份（释放 {rep.get('freedGiB', 0):.1f} GiB）" if rep.get("removed") else "，旧备份部分未删完请手动检查"
+        elif backup_path.exists():
+            cleaned_msg = f"，旧目录已保留在 {backup_path}"
+
+        return {"summary": f"槽位 {slot_id} 已切换为 VHDX 子盘（母盘 {base_key}，{child_bs}MB{cleaned_msg}）"}
+    finally:
+        if held:
+            try:
+                pool_call(ctx, settings, ident, "unhold", ["--hold-id", hold_id, "--confirm-closed"])
+            except ToolError:
+                pass
+
+
+def vhdx_detach_slot(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    slot_id = str(request.get("slot") or "").strip()
+    if not p_root or not slot_id:
+        raise ToolError("缺少 poolRoot 或 slot", exit_code=64)
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    if not vhdx_cfg:
+        raise ToolError("该工程池未启用 [vhdx]", exit_code=64)
+    view = pool_status(ctx, settings, p_root)
+    slot = next((s for s in view.get("slots") or [] if s.get("id") == slot_id), None)
+    if not slot:
+        raise ToolError(f"槽位 {slot_id} 不存在", exit_code=20)
+    vmeta = slot.get("vhdx")
+    if not isinstance(vmeta, dict):
+        raise ToolError(f"槽位 {slot_id} 不是 VHDX 子盘槽位", exit_code=64)
+    if hold_ids(slot) or lease_active(slot.get("lease")) or slot.get("state") in ("switching", "retiring", "interrupted"):
+        raise ToolError(f"槽位 {slot_id} 当前被占用或受保护，无法转回物理目录", exit_code=21)
+    slot_path = Path(str(slot.get("path") or ""))
+    if not slot_path.is_dir():
+        raise ToolError(f"槽位挂载目录不可访问：{slot_path}", exit_code=20)
+    occupants = _check_dir_occupants(ctx, slot_path)
+    if occupants:
+        desc = "、".join(f"{o.get('name')}({o.get('pid')})" for o in occupants[:5])
+        raise ToolError(f"槽位目录正在被以下进程占用：{desc}，请先关闭后再转回物理目录", exit_code=21)
+
+    base_key = str(vmeta.get("base") or "")
+    child_name = str(vmeta.get("child") or slot_id)
+    base_store = _vhdx_base_store_by_key(vhdx_cfg, base_key)
+    if not base_store:
+        raise ToolError(f"找不到隐藏母盘 {base_key}", exit_code=20)
+
+    ctx.progress(f"正在检查目标磁盘 {slot_path.parent} 剩余空间…")
+    needed_bytes = _estimate_dir_bytes(slot_path)
+    reserve_bytes = 50 * (1024 ** 3)
+    free_bytes = shutil.disk_usage(slot_path.parent).free
+    if free_bytes < needed_bytes + reserve_bytes:
+        need_gb = (needed_bytes + reserve_bytes) / (1024 ** 3)
+        free_gb = free_bytes / (1024 ** 3)
+        raise ToolError(
+            f"目标磁盘空间不足以转回物理目录：可用 {free_gb:.1f} GiB，预计至少需要 {need_gb:.1f} GiB（含 50 GiB 余量）",
+            exit_code=28,
+        )
+
+    ident = {"poolRoot": p_root, "branch": str(slot.get("branch") or ""), **({"copyId": slot["copy"]} if slot.get("copy") else {})}
+    hold_id = operation_hold({"id": f"vhdx-detach:{slot_id}"})
+    held = False
+    if ident["branch"]:
+        try:
+            pool_call(ctx, settings, ident, "hold", hold_options(hold_id, slot_path, "FiLauncher VHDX 转回物理目录", owner_pid=os.getpid()))
+            held = True
+        except ToolError:
+            held = False
+    try:
+        res = vhdx_mod.detach_child_to_physical(
+            base_store,
+            child_name,
+            str(slot_path),
+            progress_cb=ctx.progress,
+            cancel_event=CANCEL_EVENT,
+        )
+        pool_run(ctx, settings, p_root, "slot-bind-vhdx", ["--slot", slot_id, "--clear"])
+        return {"summary": f"槽位 {slot_id} 已转回普通物理目录（耗时 {res['elapsedSec']}s）", "detach": res}
+    finally:
+        if held:
+            try:
+                pool_call(ctx, settings, ident, "unhold", ["--hold-id", hold_id, "--confirm-closed"])
+            except ToolError:
+                pass
+
+
+def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    p_root = str(request.get("poolRoot") or "").strip()
+    branch = str(request.get("branch") or "").strip()
+    link_name = str(request.get("linkName") or "").strip()
+    occupied_ids = {str(x) for x in (request.get("occupiedSlotIds") or []) if x}
+    raw_pid = request.get("ownerPid")
+    owner_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+    vhdx_cfg = _pool_vhdx_config(p_root)
+    base_key, base_store = _vhdx_base_store(vhdx_cfg, branch, link_name, allow_pattern=False)
+    if not vhdx_cfg or not base_key or not base_store:
+        return {"summary": "未匹配到隐藏母盘，走常规槽位维护", "useVhdxBase": False}
+
+    base_manifest = vhdx_mod.load_manifest(base_store)
+    base_branch = str(base_manifest.get("branch") or branch or "").strip()
+    base_branch_norm = branch_dir_name(base_branch) if base_branch else ""
+
+    view = pool_status(ctx, settings, p_root)
+
+    # Phase 1: read-only inspection across same-branch child slots only.
+    # Never touch affinity-branch children (different branch) or mutate anything before checks finish.
+    candidates: list[dict] = []
+    for slot in view.get("slots") or []:
+        vmeta = slot.get("vhdx")
+        if not isinstance(vmeta, dict) or vmeta.get("base") != base_key:
+            continue
+        slot_branch = str(slot.get("branch") or "").strip()
+        if not base_branch or (slot_branch != base_branch and branch_dir_name(slot_branch) != base_branch_norm):
+            continue
+        if not _slot_is_ephemeral_clean(ctx, slot, occupied_ids):
+            continue
+        slot_id = str(slot["id"])
+        candidates.append({
+            "slotId": slot_id,
+            "branch": slot_branch,
+            "path": str(slot.get("path") or ""),
+            "childName": str(vmeta.get("child") or slot_id),
+            "blockSizeMB": int(vmeta.get("blockSizeMB") or vhdx_cfg["childBlockSizeMB"]),
+            "holdId": operation_hold({"id": f"vhdx-maint:{slot_id}"}),
+            "ident": {"poolRoot": p_root, "branch": slot_branch},
+        })
+
+    # Phase 2: hold -> detach -> daily_begin, with full rollback on any failure.
+    detached: list[dict] = []
+    held: list[dict] = []
+    reusable_mount = ""
+    for cand in candidates:
+        slot_path = cand["path"]
+        hold_acquired = False
+        if slot_path:
+            try:
+                pool_call(
+                    ctx,
+                    settings,
+                    cand["ident"],
+                    "hold",
+                    hold_options(cand["holdId"], Path(slot_path), "FiLauncher VHDX 母盘维护", owner_pid=owner_pid),
+                )
+                hold_acquired = True
+            except ToolError:
+                continue
+        try:
+            vhdx_mod.destroy_child(base_store, cand["childName"], force_unmount=False)
+        except vhdx_mod.VhdxError:
+            if hold_acquired:
+                try:
+                    pool_call(ctx, settings, cand["ident"], "unhold", ["--hold-id", cand["holdId"], "--confirm-closed"])
+                except ToolError:
+                    pass
+            continue
+        if hold_acquired:
+            held.append(cand)
+        detached.append({
+            "slotId": cand["slotId"],
+            "branch": cand["branch"],
+            "path": slot_path,
+            "childName": cand["childName"],
+            "blockSizeMB": cand["blockSizeMB"],
+            **({"holdId": cand["holdId"], "poolRoot": p_root} if hold_acquired else {}),
+        })
+        if not reusable_mount and slot_path:
+            reusable_mount = slot_path
+
+    maint_path = reusable_mount or os.path.join(vhdx_cfg["maintRoot"], base_key)
+    try:
+        res = vhdx_mod.daily_begin(base_store, mount=maint_path, policy="adaptive", force_unmount=False)
+    except Exception:
+        # Roll back any detached clean followers and release their holds if daily_begin fails
+        for item in detached:
+            try:
+                note = f"slot:{item['slotId']}" + (f" branch:{item['branch']}" if item.get("branch") else "")
+                vhdx_mod.create_child(base_store, item["childName"], mount=item["path"], note=note, block_size_mb=item["blockSizeMB"])
+            except Exception:
+                pass
+        for cand in held:
+            try:
+                pool_call(ctx, settings, cand["ident"], "unhold", ["--hold-id", cand["holdId"], "--confirm-closed"])
+            except ToolError:
+                pass
+        raise
+    return {
+        "summary": f"隐藏母盘 {base_key} 进入 {res['mode']} 维护模式（挂载于 {res['mount']}，暂退干净跟随子盘 {len(detached)} 个）",
+        "useVhdxBase": True,
+        "baseKey": base_key,
+        "baseStore": str(base_store),
+        "mode": res["mode"],
+        "mountPath": res["mount"],
+        "detachedFollowers": detached,
+    }
+
+
+def vhdx_base_maintain_end(ctx: ToolContext, settings: dict, request: dict) -> dict:
+    base_store_raw = str(request.get("baseStore") or "").strip()
+    ok = bool(request.get("ok"))
+    detached = [x for x in (request.get("detachedFollowers") or []) if isinstance(x, dict)]
+    if not base_store_raw:
+        return {"summary": "无需收尾 VHDX 母盘"}
+    base_store = Path(base_store_raw)
+    end_res = vhdx_mod.daily_end(base_store, abort=(not ok), force_unmount=True)
+    restored: list[str] = []
+    restore_errors: list[str] = []
+    for item in detached:
+        try:
+            note = f"slot:{item['slotId']}" + (f" branch:{item['branch']}" if item.get("branch") else "")
+            vhdx_mod.create_child(
+                base_store,
+                str(item["childName"]),
+                mount=str(item["path"]),
+                note=note,
+                block_size_mb=int(item.get("blockSizeMB") or vhdx_mod.DEFAULT_CHILD_BLOCK_SIZE_MB),
+            )
+            restored.append(str(item["slotId"]))
+        except Exception as exc:
+            restore_errors.append(f"{item.get('slotId')}: {exc}")
+        finally:
+            if item.get("holdId") and item.get("poolRoot") and item.get("branch"):
+                try:
+                    pool_call(
+                        ctx,
+                        settings,
+                        {"poolRoot": str(item["poolRoot"]), "branch": str(item["branch"])},
+                        "unhold",
+                        ["--hold-id", str(item["holdId"]), "--confirm-closed"],
+                    )
+                except ToolError:
+                    pass
+    summary = (
+        f"隐藏母盘维护收尾（{'提交' if ok else '回滚'}，mode={end_res['mode']}，链深={end_res['chainDepth']}，"
+        f"已恢复子盘 {len(restored)} 个"
+        + (f"，恢复失败 {len(restore_errors)} 个" if restore_errors else "")
+        + "）"
+    )
+    return {"summary": summary, "dailyEnd": end_res, "restored": restored, "restoreErrors": restore_errors}
+
+
 def mount_branch(ctx: ToolContext, settings: dict, project: dict,
                  approved_slot: str = "", approved_path: str = "", revision: int | None = None,
                  workcopy_type: str = "", inplace_slot: str = "") -> dict:
@@ -414,12 +1307,47 @@ def mount_branch(ctx: ToolContext, settings: dict, project: dict,
     if wc_type not in ("full", "tiny"):
         wc_type = _infer_workcopy_type(pool_cfg, _read_pool_toml_tags(root), physical)
     ctx.progress(f"正在准备工作副本 {project['branch']}（{slot_id}{'，' + wc_type if wc_type else ''}）")
+    created_vhdx: tuple[Path, str] | None = None
+    vhdx_cfg = _pool_vhdx_config(root)
+    if vhdx_cfg and os.name == "nt" and not slot.get("vhdx") and not _is_existing_vcs_dir(physical):
+        base_key, base_store = _vhdx_base_store(vhdx_cfg, str(project.get("branch") or ""), link_name, allow_pattern=True)
+        if base_key and base_store is not None:
+            child_bs = int(vhdx_cfg["childBlockSizeMB"])
+            ctx.progress(f"正在从隐藏母盘 {base_key} 创建 {child_bs}MB 差分 VHDX 子盘（{slot_id}）")
+            try:
+                child_res = vhdx_mod.create_child(
+                    base_store,
+                    name=slot_id,
+                    mount=physical,
+                    note=f"slot:{slot_id} branch:{project.get('branch') or ''}",
+                    block_size_mb=child_bs,
+                )
+                created_vhdx = (base_store, slot_id)
+                pool_run(ctx, settings, root, "slot-bind-vhdx", [
+                    "--slot", slot_id,
+                    "--base", base_key,
+                    "--child", slot_id,
+                    "--vhdx-path", str(child_res["vhdx"]),
+                    "--block-size-mb", str(child_bs),
+                ])
+            except vhdx_mod.VhdxError as exc:
+                pool_run(ctx, settings, root, "abandon", ["--slot", slot_id])
+                raise ToolError(f"创建差分 VHDX 子盘失败：{exc.message}", exit_code=exc.exit_code or 30, code=exc.code) from exc
     try:
         _run_pool_prepare_hook(
             ctx, settings, project, pool_cfg, view, slot, Path(physical),
             revision=revision, workcopy_type=wc_type,
         )
     except Exception:
+        if created_vhdx is not None:
+            try:
+                vhdx_mod.destroy_child(created_vhdx[0], created_vhdx[1], force_unmount=True)
+            except Exception:
+                pass
+            try:
+                pool_run(ctx, settings, root, "slot-bind-vhdx", ["--slot", slot_id, "--clear"])
+            except Exception:
+                pass
         pool_run(ctx, settings, root, "abandon", ["--slot", slot_id])
         raise
     completed = pool_run(ctx, settings, root, "complete", ["--slot", slot_id]
@@ -1936,14 +2864,24 @@ def execute_chain_step(ctx: ToolContext, settings: dict, project: dict | None, s
             slot = next((s for s in view.get("slots", [])
                          if s.get("branch") == branch and s.get("phase") == "ready"
                          and (s.get("copy") or None) == cid and s.get("path")), None)
-            if slot is None:
-                ctx.log(f"[SKIP] {label} / {branch}：未挂槽或未就绪")
-                return {"summary": "跳过（未挂槽或未就绪）", "skipped": True}
-            physical = Path(slot["path"])
+            override_root = (project_root or "").strip()
+            if override_root:
+                physical = Path(override_root)
+                should_hold = (
+                    slot is not None
+                    and os.path.normcase(str(physical)) == os.path.normcase(str(slot.get("path") or ""))
+                )
+            else:
+                if slot is None:
+                    ctx.log(f"[SKIP] {label} / {branch}：未挂槽或未就绪")
+                    return {"summary": "跳过（未挂槽或未就绪）", "skipped": True}
+                physical = Path(slot["path"])
+                should_hold = True
             ident = {"poolRoot": p_root, "branch": branch, **({"copyId": cid} if cid else {}),
                      "pinnedSlot": is_pinned_slot(project)}
-            hold_id = operation_hold({"id": f"schedule:{slot.get('id')}"})
-            pool_call(ctx, settings, ident, "hold", hold_options(hold_id, physical, "FiLauncher 定时任务", owner_pid=os.getpid()))
+            hold_id = operation_hold({"id": f"schedule:{slot.get('id')}"}) if should_hold and slot else ""
+            if should_hold and hold_id:
+                pool_call(ctx, settings, ident, "hold", hold_options(hold_id, physical, "FiLauncher 定时任务", owner_pid=os.getpid()))
             try:
                 variables = launch_variables(
                     settings,
@@ -1959,10 +2897,11 @@ def execute_chain_step(ctx: ToolContext, settings: dict, project: dict | None, s
                 plan = build_step_plan(settings, profile, variables, norm_step)
                 code = run_captured_plan(ctx, plan)
             finally:
-                try:
-                    pool_call(ctx, settings, ident, "unhold", ["--hold-id", hold_id, "--confirm-closed"])
-                except ToolError as cleanup_err:
-                    ctx.progress(f"释放临时保护失败（池引擎将在进程退出后自动回收）：{cleanup_err}")
+                if should_hold and hold_id:
+                    try:
+                        pool_call(ctx, settings, ident, "unhold", ["--hold-id", hold_id, "--confirm-closed"])
+                    except ToolError as cleanup_err:
+                        ctx.progress(f"释放临时保护失败（池引擎将在进程退出后自动回收）：{cleanup_err}")
             return {"summary": f"{label} 完成", "plan": plan, "exitCode": code}
 
         # 用户主动触发的池化工程卡工具链
@@ -2852,6 +3791,25 @@ def purge_retired_slot(ctx: ToolContext, settings: dict, request: dict) -> dict:
         raise ToolError("池引擎未返回待清理路径", exit_code=64)
     target = Path(target_raw)
 
+    vhdx_meta = target_info.get("vhdx")
+    if isinstance(vhdx_meta, dict) and vhdx_meta.get("vhdxPath") and vhdx_meta.get("child"):
+        base_store = Path(str(vhdx_meta["vhdxPath"])).parent
+        child_name = str(vhdx_meta["child"])
+        try:
+            vhdx_mod.destroy_child(base_store, child_name, force_unmount=True)
+            if target.is_dir():
+                try:
+                    target.rmdir()
+                except OSError:
+                    pass
+            pool_run(ctx, settings, p_root, "slot-purge-finish", ["--slot", slot_id, "--ok"])
+            summary = f"已卸载并秒级销毁 VHDX 子盘 {slot_id}（{vhdx_meta['vhdxPath']}）"
+            ctx.log(summary)
+            return {"summary": summary}
+        except Exception as exc:
+            pool_run(ctx, settings, p_root, "slot-purge-finish", ["--slot", slot_id, "--error", str(exc)[:400]])
+            raise ToolError(f"销毁 VHDX 子盘失败：{exc}", exit_code=30) from exc
+
     if not target.exists():
         pool_run(ctx, settings, p_root, "slot-purge-finish", ["--slot", slot_id, "--ok"])
         return {"summary": f"目录 {target} 已不存在，已从待删清单清除"}
@@ -3084,6 +4042,30 @@ def _perform(ctx: ToolContext, request: dict) -> dict:
     approved_path = str(request.get("approvedPath") or "")
     if action == "slot-purge":
         return purge_retired_slot(ctx, settings, request)
+    if action == "vhdx-reconcile-mounts":
+        return vhdx_reconcile_mounts(ctx, settings)
+    if action == "vhdx-slot-reset":
+        return vhdx_slot_reset(ctx, settings, request)
+    if action == "vhdx-slot-audit":
+        return vhdx_slot_audit(ctx, settings, request)
+    if action == "vhdx-base-list":
+        return vhdx_base_list(ctx, settings, request)
+    if action == "vhdx-base-meta":
+        return vhdx_base_update_meta(ctx, settings, request)
+    if action == "vhdx-base-delete":
+        return vhdx_base_delete(ctx, settings, request)
+    if action == "vhdx-child-destroy":
+        return vhdx_child_destroy(ctx, settings, request)
+    if action == "vhdx-base-compact":
+        return vhdx_base_compact(ctx, settings, request)
+    if action == "vhdx-convert":
+        return vhdx_convert_slot(ctx, settings, request)
+    if action == "vhdx-detach":
+        return vhdx_detach_slot(ctx, settings, request)
+    if action == "vhdx-base-maintain-begin":
+        return vhdx_base_maintain_begin(ctx, settings, request)
+    if action == "vhdx-base-maintain-end":
+        return vhdx_base_maintain_end(ctx, settings, request)
     if action == "set-link":
         return set_card_link(ctx, settings, project, str(request.get("linkName") or ""))
     if action == "set-pin":

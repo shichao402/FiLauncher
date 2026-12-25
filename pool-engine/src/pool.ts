@@ -39,6 +39,7 @@ import {
   type PoolState,
   type Slot,
   type SlotOp,
+  type VhdxSlotMeta,
 } from "./state";
 import { applySparse, Cancelled, hasLocalOnlyContents, sparseCheckout, svn, svnBusy, svnInfo, svnStatus, type SvnCtx } from "./svn";
 import { matchingSlot, pegUrl, rankPlacement, sameCopy, targetsCopy, taskHoldId, type Destination, type PlacementOption, type PlacementPlan } from "./placement";
@@ -109,6 +110,7 @@ export type SlotView = {
   target: string | null;
   holds: Array<{ id: string } & Hold>;
   variables: Record<string, string>;
+  vhdx: VhdxSlotMeta | null;
 };
 
 export function slotState(slot: Slot, now: Date): SlotView["state"] {
@@ -196,6 +198,7 @@ export function viewSlots(pool: Pool, state: PoolState): SlotView[] {
     target: slot.op?.target ?? null,
     holds: holdList(slot, now),
     variables: { ...(slot.variables ?? {}) },
+    vhdx: slot.vhdx ? { ...slot.vhdx } : null,
   }));
 }
 
@@ -207,6 +210,7 @@ export type RetiredSlotView = {
   status: "kept" | "purging" | "failed";
   exists: boolean;
   lastError: string | null;
+  vhdx: VhdxSlotMeta | null;
 };
 
 export function viewRetired(state: PoolState): RetiredSlotView[] {
@@ -224,15 +228,16 @@ export function viewRetired(state: PoolState): RetiredSlotView[] {
       status,
       exists: existsSync(item.path),
       lastError,
+      vhdx: item.vhdx ? { ...item.vhdx } : null,
     };
   });
 }
 
-export type PoolView = { root: string; maxSlots: number | null; projects: string[]; tags: string[]; storage: PoolConfig["storage"]; variables: Record<string, string>; slots: SlotView[]; retired: RetiredSlotView[] };
+export type PoolView = { root: string; maxSlots: number | null; projects: string[]; tags: string[]; storage: PoolConfig["storage"]; vhdx: PoolConfig["vhdx"] | null; variables: Record<string, string>; slots: SlotView[]; retired: RetiredSlotView[] };
 
 export function poolView(pool: Pool, state: PoolState): PoolView {
   return { root: pool.root, maxSlots: pool.config.maxSlots ?? null, projects: pool.config.projects, tags: pool.config.tags, storage: pool.config.storage,
-    variables: { ...pool.config.variables }, slots: viewSlots(pool, state), retired: viewRetired(state) };
+    vhdx: pool.config.vhdx ?? null, variables: { ...pool.config.variables }, slots: viewSlots(pool, state), retired: viewRetired(state) };
 }
 
 const STATE_TEXT: Record<SlotView["state"], string> = {

@@ -120,6 +120,7 @@ export function rankPlacement(paths: PoolPaths, state: PoolState, config: PoolCo
     }
     return { branch: target.branch, ...(target.revision === undefined ? {} : { revision: target.revision }), selected: option, candidates: [option] };
   }
+  const vhdxMode = Boolean(config.vhdx);
   type Ranked = { option: PlacementOption; tier: number; score: SwitchScore };
   const ranked: Ranked[] = [];
   let reason: string | undefined;
@@ -128,9 +129,11 @@ export function rankPlacement(paths: PoolPaths, state: PoolState, config: PoolCo
     try { assertStorageParent(wc); } catch { continue; }
     const projectSlot = isProject(s, config);
     const score = scoreSwitchSlot(s, target, projectSlot);
-    // 复用空闲槽（避免大仓从零 checkout）：非工程空闲槽(tier 0) > 工程空闲槽(tier 1) > 新建空槽(tier 2)。
+    // VHDX 模式下优先复用空槽(-1)与新建差分槽(0)，仅在受限/满槽时回落复用已有分支的空闲槽(1/2)。
+    // 物理模式下保持：非工程空闲槽(0) > 工程空闲槽(1) > 新建空槽(2)。
+    const tier = vhdxMode ? (!s.branch ? -1 : projectSlot ? 2 : 1) : (projectSlot ? 1 : 0);
     ranked.push({
-      tier: projectSlot ? 1 : 0,
+      tier,
       score,
       option: { mode: "switch", slot: s.id, path: wc, fromBranch: s.branch, fromCopy: s.copy, reason: score.reason },
     });
@@ -138,10 +141,11 @@ export function rankPlacement(paths: PoolPaths, state: PoolState, config: PoolCo
   if (!hasSlotLimit(config) || state.slots.length < config.maxSlots) {
     const id = nextSlotId(state);
     try {
+      const createReason = vhdxMode ? "新建 VHDX 差分槽位（从隐藏母盘秒建）" : "新建空槽位（需全量检出）";
       ranked.push({
-        tier: 2,
-        score: { distance: Number.POSITIVE_INFINITY, revDiff: Number.POSITIVE_INFINITY, lastUsedMs: 0, reason: "新建空槽位（需全量检出）" },
-        option: { mode: "create", slot: id, path: selectSlotPath(paths, state, id, config.storage), reason: "新建空槽位（需全量检出）" },
+        tier: vhdxMode ? 0 : 2,
+        score: { distance: Number.POSITIVE_INFINITY, revDiff: Number.POSITIVE_INFINITY, lastUsedMs: 0, reason: createReason },
+        option: { mode: "create", slot: id, path: selectSlotPath(paths, state, id, config.storage), reason: createReason },
       });
     } catch (error) { reason = error instanceof Error ? error.message : String(error); }
   }

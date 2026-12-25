@@ -26,7 +26,10 @@ fn is_captured_app_request(request: &Value) -> bool {
 fn should_capture_log(request: &Value) -> bool {
     if request["pipeline"] == true { return true; }
     if is_captured_app_request(request) { return true; }
-    matches!(request["action"].as_str(), Some("tool" | "update" | "prepare" | "copy-create" | "slot-purge"))
+    matches!(
+        request["action"].as_str(),
+        Some("tool" | "update" | "prepare" | "copy-create" | "slot-purge" | "vhdx-convert" | "vhdx-detach" | "vhdx-base-compact")
+    )
 }
 
 fn task_tool_meta(request: &Value) -> (String, String, String, String) {
@@ -47,6 +50,9 @@ fn task_tool_meta(request: &Value) -> (String, String, String, String) {
             "prepare" => Some("挂槽准备"),
             "copy-create" => Some("借调任务副本"),
             "slot-purge" => Some("彻底删除退役槽位"),
+            "vhdx-convert" => Some("转为 VHDX"),
+            "vhdx-detach" => Some("VHDX 转回物理目录"),
+            "vhdx-base-compact" => Some("合并 VHDX 增量链"),
             _ => None,
         })
         .unwrap_or(&tool_id)
@@ -300,6 +306,7 @@ pub fn start(state: &Shared, mut request: Value) -> Result<Value, String> {
             action,
             "inspect" | "prepare" | "update" | "release" | "copy-create" | "finish"
                 | "open" | "run-app" | "directory" | "slot-purge"
+                | "vhdx-convert" | "vhdx-detach" | "vhdx-base-compact"
         );
         if !pool_updated_inline && !pool_root_str.is_empty() && touches_pool {
             let _ = crate::occupancy::refresh_pool_view(&cloned, &pool_root_str, false);
@@ -1014,6 +1021,31 @@ fn on_error_action(rule: &Value) -> &str {
 /// 通用单目标多步骤工具链流水线：工程卡片、快速启动与定时任务三路共用。
 /// 每步独立申请/释放并发配额并统一走 `run_guarded_step`（乐观执行 / RmGetList 句柄归因 / lockPolicy 自愈），
 /// 支持步骤级 `onError`（throw / ignore / retry / recover）与失败后 `resumeFromStep` 断点续跑。
+fn active_occupied_slot_ids(projects: &[Value], sessions: &crate::occupancy::Board) -> Vec<String> {
+    let mut ids = Vec::new();
+    for p in projects {
+        let pid = p["id"].as_str().unwrap_or("");
+        if sessions.get(pid).is_some_and(|e| e.state == "active") {
+            let sid = p["inspection"]["slotId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p["inspection"]["slot"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| p["slotId"].as_str().filter(|s| !s.is_empty()));
+            if let Some(s) = sid {
+                if !ids.iter().any(|x| x == s) {
+                    ids.push(s.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn pool_has_vhdx_section(pool_root: &str) -> bool {
+    fs::read_to_string(Path::new(pool_root).join("pool.toml"))
+        .is_ok_and(|txt| txt.lines().any(|l| l.trim() == "[vhdx]"))
+}
+
 fn execute_pipeline(
     state: &Shared,
     id: &str,
@@ -1097,6 +1129,71 @@ fn execute_pipeline(
     let mut all_ok = true;
     let mut canceled_midway = false;
 
+    // 隐藏 VHDX 母盘维护：计划任务对池化工程执行时，自动切换为母盘/增量层维护并在收尾保证封锁 +R 与恢复跟随子盘。
+    let mut vhdx_maint: Option<Value> = None;
+    if schedule_mode && request["usesPool"] == true {
+        let pool_root_str = request["project"]["poolRoot"].as_str().unwrap_or("");
+        let branch_str = request["project"]["branch"].as_str().unwrap_or("");
+        let link_name_str = request["project"]["linkName"].as_str().unwrap_or("");
+        if !pool_root_str.is_empty() && !branch_str.is_empty() && pool_has_vhdx_section(pool_root_str) {
+            let _maint_permit = match acquire_for_task(
+                state,
+                id,
+                &["svn-io".to_owned()],
+                Some("VHDX 母盘维护准备"),
+                log_session.as_ref(),
+            ) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    canceled_midway = true;
+                    None
+                }
+            };
+            if !canceled_midway {
+                let occupied_slot_ids = state
+                    .model
+                    .lock()
+                    .map(|m| active_occupied_slot_ids(&m.projects, &m.sessions))
+                    .unwrap_or_default();
+                let begin_req = json!({
+                    "action": "vhdx-base-maintain-begin",
+                    "poolRoot": pool_root_str,
+                    "branch": branch_str,
+                    "linkName": link_name_str,
+                    "occupiedSlotIds": occupied_slot_ids,
+                    "ownerPid": std::process::id(),
+                    "settings": request["settings"],
+                    "project": {"id": format!("vhdx-maint:{id}"), "origin": "tool"},
+                });
+                match run_sync_action(state, begin_req, 600) {
+                    Ok(res) => {
+                        if res["useVhdxBase"] == true {
+                            if let Some(session) = &log_session {
+                                session.write_note(&format!(
+                                    "[VHDX] 隐藏母盘维护模式（base={}, mode={}, mount={}）",
+                                    res["baseKey"].as_str().unwrap_or(""),
+                                    res["mode"].as_str().unwrap_or(""),
+                                    res["mountPath"].as_str().unwrap_or(""),
+                                ));
+                            }
+                            vhdx_maint = Some(res);
+                        }
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        let msg = format!("VHDX 隐藏母盘维护准备失败：{err}");
+                        if let Some(session) = &log_session {
+                            session.write_note(&format!("[VHDX][ERR] {msg}"));
+                        }
+                        summaries.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    let vhdx_override_root = vhdx_maint.as_ref().and_then(|v| v["mountPath"].as_str()).map(str::to_owned);
+
+    if all_ok && !canceled_midway {
     for (idx, step) in steps.iter().enumerate() {
         if idx < resume_from {
             let sid = crate::chains::step_id(step).unwrap_or("");
@@ -1171,17 +1268,25 @@ fn execute_pipeline(
             } else {
                 request["project"].clone()
             };
-            let mut probe_req = request.clone();
-            probe_req["project"] = proj.clone();
-            let paths = crate::lock_guard::request_target_paths(&m, &probe_req);
-            (proj, if paths.is_empty() { target_paths.clone() } else { paths })
-        }).unwrap_or_else(|_| (request["project"].clone(), target_paths.clone()));
+            let paths = if let Some(ref mpath) = vhdx_override_root {
+                vec![mpath.clone()]
+            } else {
+                let mut probe_req = request.clone();
+                probe_req["project"] = proj.clone();
+                let p = crate::lock_guard::request_target_paths(&m, &probe_req);
+                if p.is_empty() { target_paths.clone() } else { p }
+            };
+            (proj, paths)
+        }).unwrap_or_else(|_| {
+            let paths = vhdx_override_root.as_ref().map(|p| vec![p.clone()]).unwrap_or_else(|| target_paths.clone());
+            (request["project"].clone(), paths)
+        });
 
         let mut step_req = json!({
             "action": "chain-step",
             "settings": request["settings"],
             "project": live_project,
-            "projectRoot": request["projectRoot"],
+            "projectRoot": vhdx_override_root.as_deref().map(|s| json!(s)).unwrap_or_else(|| request["projectRoot"].clone()),
             "step": step,
             "scheduleMode": schedule_mode,
             "approvedSlot": if idx == resume_from { request["approvedSlot"].clone() } else { Value::Null },
@@ -1394,6 +1499,32 @@ fn execute_pipeline(
             break;
         }
         // `_permit` 在此处 drop：立即归还当前步骤占用的并发配额 key 并唤醒其他工程！
+    }
+    }
+
+    if let Some(maint) = vhdx_maint.take() {
+        let maint_ok = all_ok && !canceled_midway && !is_task_canceled(state, id);
+        let end_req = json!({
+            "action": "vhdx-base-maintain-end",
+            "baseStore": maint["baseStore"],
+            "ok": maint_ok,
+            "detachedFollowers": maint["detachedFollowers"],
+            "settings": request["settings"],
+            "project": {"id": format!("vhdx-maint-end:{id}"), "origin": "tool"},
+        });
+        match run_sync_action(state, end_req, 300) {
+            Ok(resp) => {
+                if let Some(session) = &log_session {
+                    session.write_note(&format!("[VHDX] {}", resp["summary"].as_str().unwrap_or("隐藏母盘维护已收尾")));
+                }
+            }
+            Err(err) => {
+                all_ok = false;
+                if let Some(session) = &log_session {
+                    session.write_note(&format!("[VHDX][ERR] 隐藏母盘维护收尾失败：{err}"));
+                }
+            }
+        }
     }
 
     if canceled_midway || is_task_canceled(state, id) {
@@ -1890,5 +2021,22 @@ mod tests {
         assert!(should_notify("prepare"));
         assert!(should_notify("update"));
         assert!(should_notify("tool"));
+    }
+    #[test] fn active_occupied_slot_ids_reads_inspection_slot_id() {
+        let projects = vec![
+            json!({"id": "p1", "inspection": {"slotId": "s01"}}),
+            json!({"id": "p2", "inspection": {"slot": "s02"}}),
+            json!({"id": "p3", "slotId": "s03"}),
+            json!({"id": "p4", "inspection": {"slotId": "s04"}}),
+            json!({"id": "p5", "inspection": {"slotId": "s01"}}),
+        ];
+        let sessions = crate::occupancy::Board::from([
+            ("p1".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+            ("p2".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+            ("p3".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+            ("p4".to_owned(), crate::occupancy::Entry { state: "idle".into(), ..Default::default() }),
+            ("p5".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+        ]);
+        assert_eq!(active_occupied_slot_ids(&projects, &sessions), vec!["s01", "s02", "s03"]);
     }
 }

@@ -82,6 +82,10 @@ def run_cli(argv: list[str] | None = None) -> int:
         from .launcher_ctl import main as run_launcher_ctl
 
         return run_launcher_ctl(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "vhdx":
+        from .vhdx import main as run_vhdx
+
+        return run_vhdx(raw_argv[1:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     spec = TOOL_SPECS.get(args.tool)

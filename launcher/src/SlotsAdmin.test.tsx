@@ -176,4 +176,89 @@ describe('SlotsAdmin', () => {
     });
     expect(screen.queryByText(/\/ 上限/)).toBeNull();
   });
+
+  it('supports enabling vhdx config, editing base affinity rules, and converting/detaching slots', async () => {
+    const vhdxView: SlotsAdminView = {
+      ...sampleView,
+      slots: [
+        { id: 's01', branch: 'Rel_S2_20261106', state: 'idle', path: 'E:\\demo-pool\\slots\\s01', variables: {} },
+        {
+          id: 's05', branch: 'trunk', state: 'idle', path: 'G:\\slots\\s05', variables: {},
+          vhdx: { base: 'trunk-verify', child: 's05', vhdxPath: 'G:\\vhdx\\trunk-verify\\verify-s05.vhdx', blockSizeMB: 1 },
+        },
+      ],
+      vhdx: {
+        config: { storeRoot: 'G:\\vhdx', storeRoots: ['G:\\vhdx', 'E:\\vhdx'], baseBlockSizeMB: 4, childBlockSizeMB: 1, defaultBaseSizeGB: 1400 },
+        roots: [
+          { path: 'G:\\vhdx', exists: true, totalGiB: 1863, usedGiB: 985, freeGiB: 878 },
+          { path: 'E:\\vhdx', exists: true, totalGiB: 3626, usedGiB: 2970, freeGiB: 656 },
+        ],
+        bases: [
+          {
+            baseKey: 'trunk-verify', branch: 'trunk', matchPatterns: ['App_Daily'],
+            storeRoot: 'G:\\vhdx', storeDir: 'G:\\vhdx\\trunk-verify', basePath: 'G:\\vhdx\\trunk-verify\\base.vhdx',
+            baseSizeGB: 919.1, readonly: true, head: 'G:\\vhdx\\trunk-verify\\base.vhdx', chainDepth: 0,
+            dailyChain: [], childrenCount: 1, pendingDaily: null, blockSizeMB: 4,
+            children: [{ name: 's05', vhdx: 'G:\\vhdx\\trunk-verify\\verify-s05.vhdx', mount: 'G:\\slots\\s05', sizeGB: 0.05 }],
+          },
+        ],
+        activeTasks: [],
+      },
+    };
+    apiMock.mockResolvedValueOnce(vhdxView);
+    apiMock.mockResolvedValueOnce({ ok: true, summary: '已更新规则', view: vhdxView });
+    apiMock.mockResolvedValueOnce({ ok: true, taskId: 't-conv', summary: '已启动后台转换', view: vhdxView });
+    apiMock.mockResolvedValueOnce({ ok: true, taskId: 't-det', summary: '已启动转回', view: vhdxView });
+
+    render(<SlotsAdmin id="full" onError={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('trunk-verify')).toBeTruthy();
+    });
+
+    // 编辑亲缘规则
+    fireEvent.click(screen.getByText('编辑规则'));
+    fireEvent.change(screen.getByLabelText('母盘 trunk-verify 亲缘规则'), { target: { value: 'App_Daily, Dev_*' } });
+    fireEvent.click(screen.getByText('保存规则'));
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith('POST', '/api/pools/full/slots-admin', {
+        action: 'vhdx-base-meta',
+        baseKey: 'trunk-verify',
+        storeDir: 'G:\\vhdx\\trunk-verify',
+        label: '',
+        tags: [],
+        note: '',
+        branch: 'trunk',
+        matchPatterns: ['App_Daily', 'Dev_*'],
+      });
+    });
+
+    // 物理槽位转为 VHDX
+    fireEvent.click(screen.getByText('转为 VHDX'));
+    fireEvent.click(screen.getByText('开始后台转换'));
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith('POST', '/api/pools/full/slots-admin', expect.objectContaining({
+        action: 'vhdx-convert',
+        slot: 's01',
+        storeRoot: 'G:\\vhdx',
+        baseKey: 'b01',
+        cleanupBackup: true,
+      }));
+    });
+
+    // VHDX 槽位转回物理目录（需二次确认）
+    fireEvent.click(screen.getByText('转回物理目录'));
+    const confirmDetachBtn = screen.getByText('确认转回') as HTMLButtonElement;
+    expect(confirmDetachBtn.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('确认转回物理目录 s05'), { target: { value: 's05' } });
+    expect(confirmDetachBtn.disabled).toBe(false);
+    fireEvent.click(confirmDetachBtn);
+    await waitFor(() => {
+      expect(apiMock).toHaveBeenCalledWith('POST', '/api/pools/full/slots-admin', {
+        action: 'vhdx-detach',
+        slot: 's05',
+        confirmSlot: 's05',
+      });
+    });
+  });
 });

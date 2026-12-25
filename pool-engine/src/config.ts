@@ -8,6 +8,14 @@ import { parse, TomlError } from "smol-toml";
 import { UsageError } from "../shared/cli";
 
 export type StorageRoot = { path: string; minFreeGiB: number };
+export type VhdxConfig = {
+  storeRoot: string;
+  storeRoots: string[];
+  baseBlockSizeMB: number;
+  childBlockSizeMB: number;
+  defaultBaseSizeGB: number;
+  maintRoot: string;
+};
 export type PoolConfig = {
   maxSlots: number | null;
   defaultTtl: string;
@@ -18,6 +26,7 @@ export type PoolConfig = {
   tags: string[];
   patchRetentionDays: number;
   storage: { roots: StorageRoot[]; minFreeGiB: number };
+  vhdx?: VhdxConfig;
   variables: Record<string, string>;
 };
 
@@ -29,10 +38,11 @@ export function hasSlotLimit(config: Pick<PoolConfig, "maxSlots">): config is { 
 
 export const CONFIG_FILE = "pool.toml";
 
-const TOP_KEYS = new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "variables"]);
+const TOP_KEYS = new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "variables"]);
 const BRANCH_KEYS = new Set(["pattern", "listFrom", "recentDays"]);
 const STORAGE_KEYS = new Set(["roots", "minFreeGiB"]);
 const ROOT_KEYS = new Set(["path", "minFreeGiB"]);
+const VHDX_KEYS = new Set(["storeRoot", "storeRoots", "baseBlockSizeMB", "childBlockSizeMB", "defaultBaseSizeGB", "maintRoot"]);
 
 export const TTL_RE = /^(\d+)(m|h|d|w)$/;
 
@@ -156,6 +166,7 @@ export function parseConfig(text: string): PoolConfig {
     if (!isBranchName(name)) fail("", "projects", `分支名不合法：${name}`);
   }
   const storage = parseStorage(table("storage", STORAGE_KEYS), fail, int);
+  const vhdx = raw.vhdx !== undefined ? parseVhdx(table("vhdx", VHDX_KEYS), fail, int, str) : undefined;
   const variables = parseVariables(raw.variables, fail);
 
   return {
@@ -168,8 +179,73 @@ export function parseConfig(text: string): PoolConfig {
     tags,
     patchRetentionDays,
     storage,
+    ...(vhdx ? { vhdx } : {}),
     variables,
   };
+}
+
+function isPowerOfTwoMB(n: number): boolean {
+  return Number.isInteger(n) && n >= 1 && n <= 256 && (n & (n - 1)) === 0;
+}
+
+function normalizeVhdxDir(dirRaw: string, key: string, fail: Fail): string {
+  const trimmed = dirRaw.trim();
+  if (!trimmed || !path.isAbsolute(trimmed) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(trimmed))) {
+    fail("vhdx", key, `应为本机绝对目录：${dirRaw}`);
+  }
+  if (path.resolve(trimmed) === path.parse(path.resolve(trimmed)).root || /[\u0000-\u001f]/.test(trimmed)) {
+    fail("vhdx", key, `不能使用盘根或含控制字符的目录：${dirRaw}`);
+  }
+  return path.normalize(trimmed).replace(/[\\/]+$/, "");
+}
+
+function parseVhdx(
+  raw: Record<string, unknown>,
+  fail: Fail,
+  int: Int,
+  str: (section: string, key: string, value: unknown, fallback?: string) => string,
+): VhdxConfig {
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  const pushRoot = (candidate: string, key: string) => {
+    const norm = normalizeVhdxDir(candidate, key, fail);
+    const k = storageKey(norm);
+    if (!seen.has(k)) {
+      seen.add(k);
+      collected.push(norm);
+    }
+  };
+  if (raw.storeRoots !== undefined) {
+    if (!Array.isArray(raw.storeRoots) || raw.storeRoots.length === 0) {
+      fail("vhdx", "storeRoots", "应为非空字符串数组");
+    }
+    for (const item of raw.storeRoots) {
+      if (typeof item !== "string" || !item.trim()) {
+        fail("vhdx", "storeRoots", "每项应为非空目录字符串");
+      }
+      pushRoot(item, "storeRoots");
+    }
+  }
+  if (raw.storeRoot !== undefined) {
+    const storeRootRaw = str("vhdx", "storeRoot", raw.storeRoot);
+    pushRoot(storeRootRaw, "storeRoot");
+  }
+  if (collected.length === 0) {
+    fail("vhdx", "storeRoot", "缺少 storeRoot 或 storeRoots");
+  }
+  const storeRoot = collected[0];
+  const baseBlockSizeMB = int("vhdx", "baseBlockSizeMB", raw.baseBlockSizeMB, 4, 1);
+  if (!isPowerOfTwoMB(baseBlockSizeMB)) fail("vhdx", "baseBlockSizeMB", "应为 1..256 之间的 2 的幂");
+  const childBlockSizeMB = int("vhdx", "childBlockSizeMB", raw.childBlockSizeMB, 1, 1);
+  if (!isPowerOfTwoMB(childBlockSizeMB)) fail("vhdx", "childBlockSizeMB", "应为 1..256 之间的 2 的幂");
+  const defaultBaseSizeGB = int("vhdx", "defaultBaseSizeGB", raw.defaultBaseSizeGB, 1400, 100);
+  if (defaultBaseSizeGB > 65536) fail("vhdx", "defaultBaseSizeGB", "应为 100..65536 之间的整数");
+
+  let maintRoot = path.join(storeRoot, ".maint");
+  if (raw.maintRoot !== undefined) {
+    maintRoot = normalizeVhdxDir(str("vhdx", "maintRoot", raw.maintRoot), "maintRoot", fail);
+  }
+  return { storeRoot, storeRoots: collected, baseBlockSizeMB, childBlockSizeMB, defaultBaseSizeGB, maintRoot };
 }
 
 type Fail = (section: string, key: string | undefined, message: string) => never;
@@ -251,6 +327,20 @@ function validateConfigForPool(root: string, config: PoolConfig): PoolConfig {
       throw new ConfigError(`${CONFIG_FILE} storage.roots：${r.path} 不能包含池定义目录 ${root}`);
     }
   }
+  if (config.vhdx) {
+    const rootsToCheck = config.vhdx.storeRoots.length ? config.vhdx.storeRoots : [config.vhdx.storeRoot];
+    for (const sr of rootsToCheck) {
+      const storeKey = storageKey(path.resolve(sr));
+      const relInPool = path.relative(pool, storeKey);
+      if (relInPool === "" || (relInPool !== ".." && !relInPool.startsWith(`..${path.sep}`) && !path.isAbsolute(relInPool))) {
+        throw new ConfigError(`${CONFIG_FILE} vhdx.storeRoot：${sr} 不能在池定义目录 ${root} 里面`);
+      }
+      const relContainsPool = path.relative(storeKey, pool);
+      if (relContainsPool === "" || (relContainsPool !== ".." && !relContainsPool.startsWith(`..${path.sep}`) && !path.isAbsolute(relContainsPool))) {
+        throw new ConfigError(`${CONFIG_FILE} vhdx.storeRoot：${sr} 不能包含池定义目录 ${root}`);
+      }
+    }
+  }
   return config;
 }
 
@@ -326,6 +416,78 @@ export function saveStorageConfig(root: string, roots: StorageRoot[], minFreeGiB
   if (!existsSync(file)) throw new ConfigError(`池根 ${root} 下没有 ${CONFIG_FILE}`);
   const original = readFileSync(file, "utf8");
   const updated = updateStorageConfigText(original, roots, minFreeGiB);
+  const parsed = validateConfigForPool(root, parseConfig(updated));
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, updated, "utf8");
+  renameSync(tmp, file);
+  return parsed;
+}
+
+/** 仅替换/追加/移除 pool.toml 的 [vhdx] 段，完整保留注释、换行风格与其他配置段。 */
+export function updateVhdxConfigText(text: string, vhdx: VhdxConfig | null): string {
+  const hasBom = text.startsWith("\uFEFF");
+  const body = hasBom ? text.slice(1) : text;
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const lines = body.split(/\r?\n/);
+
+  let start = -1;
+  let end = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    const header = trimmed.match(/^\[\s*([^\]]+?)\s*\]/);
+    if (!header) continue;
+    if (start === -1) {
+      if (header[1] === "vhdx") start = i;
+    } else {
+      end = i;
+      break;
+    }
+  }
+
+  let nextLines: string[];
+  if (vhdx === null) {
+    if (start !== -1) {
+      const before = lines.slice(0, start);
+      while (before.length > 0 && before[before.length - 1].trim() === "") before.pop();
+      const after = lines.slice(end);
+      nextLines = after.length > 0 ? [...before, "", ...after] : before;
+    } else {
+      nextLines = lines;
+    }
+  } else {
+    const roots = vhdx.storeRoots.length ? vhdx.storeRoots : [vhdx.storeRoot];
+    const block: string[] = [
+      "[vhdx]",
+      `storeRoot = ${tomlString(path.normalize(roots[0]).replace(/[\\/]+$/, ""))}`,
+      `storeRoots = [`,
+      ...roots.map((r) => `  ${tomlString(path.normalize(r).replace(/[\\/]+$/, ""))},`),
+      `]`,
+      `baseBlockSizeMB = ${vhdx.baseBlockSizeMB}`,
+      `childBlockSizeMB = ${vhdx.childBlockSizeMB}`,
+      `defaultBaseSizeGB = ${vhdx.defaultBaseSizeGB}`,
+    ];
+    if (start !== -1) {
+      const hadTrailingBlank = end < lines.length && end > start && lines[end - 1].trim() === "";
+      const replacement = hadTrailingBlank ? [...block, ""] : block;
+      nextLines = [...lines.slice(0, start), ...replacement, ...lines.slice(end)];
+    } else {
+      const kept = [...lines];
+      while (kept.length > 0 && kept[kept.length - 1].trim() === "") kept.pop();
+      nextLines = kept.length > 0 ? [...kept, "", ...block, ""] : [...block, ""];
+    }
+  }
+
+  let out = nextLines.join(eol);
+  if (!out.endsWith(eol)) out += eol;
+  return (hasBom ? "\uFEFF" : "") + out;
+}
+
+/** 校验并原子写回或移除 pool.toml 的 [vhdx] 段，返回重新解析后的 PoolConfig。 */
+export function saveVhdxConfig(root: string, vhdx: VhdxConfig | null): PoolConfig {
+  const file = configPath(root);
+  if (!existsSync(file)) throw new ConfigError(`池根 ${root} 下没有 ${CONFIG_FILE}`);
+  const original = readFileSync(file, "utf8");
+  const updated = updateVhdxConfigText(original, vhdx);
   const parsed = validateConfigForPool(root, parseConfig(updated));
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, updated, "utf8");

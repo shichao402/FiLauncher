@@ -13,7 +13,7 @@ mod palette;
 #[cfg(feature = "desktop")]
 mod relkit_sidecar;
 pub mod scheduler;
-mod slots_admin;
+pub mod slots_admin;
 mod spawn;
 mod tasks;
 mod tool_source;
@@ -88,7 +88,7 @@ pub fn secure_home(home: &std::path::Path) -> Result<(), String> {
 
 #[cfg(feature = "desktop")]
 mod desktop {
-    use super::{deps, domain, home, host, http, logs, occupancy, palette, scheduler, secure_home, updater};
+    use super::{deps, domain, home, host, http, logs, occupancy, palette, scheduler, secure_home, slots_admin, updater};
     use domain::Shared;
     use serde_json::{json, Value};
     use std::{path::PathBuf, sync::Arc};
@@ -189,6 +189,7 @@ mod desktop {
                 occupancy::start(&state);
                 scheduler::start(&state);
                 logs::start_cleaner(&state);
+                slots_admin::start_vhdx_reconcile(&state);
                 // 呼出快捷键被占用不影响启动：原因记在状态里，设置页“快速启动”可见。
                 let hotkey = state
                     .model

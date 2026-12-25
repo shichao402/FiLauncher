@@ -77,6 +77,23 @@ L2/L3 不是工程卡的下级属性，而是执行上下文里额外拿到的�
 - 保留真实能力：物理路径优先打开、占用跟踪与自动收工、任务副本、借调可选版本号、dev/stable 更新、项目集、Git 工程、CI 与发布链路；原地保留目录与稀疏检出等结构能力改由工程准备工具承担。
 - 重试绑定原 placement 的槽位与版本；槽位不再可用时明确失败，不重新估算、不改选槽。
 
+## 可选差分 VHDX 隐藏母盘后端（`[vhdx]`）
+
+Windows 下可在 `pool.toml` 中声明可选 `[vhdx]` 段，将只读基准母盘下沉隐藏，槽位以轻量级差分 VHDX 子盘（默认 `1 MB` 块）挂载：
+
+```toml
+[vhdx]
+storeRoot = "G:\\workspace\\MyPool-VHDX"
+baseBlockSizeMB = 4      # 可选，1..256 的 2 的幂，默认 4
+childBlockSizeMB = 1     # 可选，1..256 的 2 的幂，默认 1
+# maintRoot = "G:\\workspace\\MyPool-VHDX\\.maint"  # 可选，默认 <storeRoot>/.maint
+```
+
+- `storeRoot` 下按分支目录名放置只读母盘 Store（含 `base.vhdx` 与 `manifest.json`），不生成工程卡，不对用户开放直接打开。
+- 槽位 `state.json` 可选记录 `vhdx` 元信息（`base` / `child` / `vhdxPath` / `blockSizeMB`），经 `slot-bind-vhdx` 维护，剔除/恢复时完整保留；彻底删除时直接卸载并删除 `.vhdx`（秒级回收）。
+- Launcher 启动时自动调用 `vhdx-reconcile-mounts` 重挂重启后掉线的活跃子盘；定时维护自动暂退干净空闲跟随子盘并切换母盘/增量层（`adaptive` 策略），结束或失败时强制封锁 `+R` 并恢复跟随子盘。
+- 槽位管理面板提供隐藏母盘只读状态、「合并增量链」、以及子盘级「重置子盘」与「空间审计」（BAT + Sector Bitmap 写放大 + 物理块目录归因）。
+
 ## 断代边界
 
 0.2.0 起不接受任何旧格式输入。删除旧式清理配置、`Lineage`/`sharedSpan`/`farSpan`、远切换确认、`protectedRevision`、`guardFullCreate`/`fullCreate` 单独确认，以及 `runPoolRules`/`archiveChanges`/`detachLocalArtifacts` 特例分支。状态重建，槽位物理目录保留。

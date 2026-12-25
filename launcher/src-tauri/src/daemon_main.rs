@@ -1,6 +1,6 @@
 //! 无头常驻服务二进制（filauncherd）：在 Linux / macOS / Windows 无桌面环境下运行 FiLauncher 后端核心与 HTTP/SSE 服务。
 
-use filauncher_lib::{deps, domain, home, host::HeadlessHost, http, logs, scheduler, secure_home};
+use filauncher_lib::{deps, domain, home, host::HeadlessHost, http, logs, scheduler, secure_home, slots_admin};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -282,6 +282,7 @@ fn run() -> Result<(), String> {
     let handle = http::start_with_config(&state, config)?;
     scheduler::start(&state);
     logs::start_cleaner(&state);
+    slots_admin::start_vhdx_reconcile(&state);
     // 无头守护进程跳过桌面占用轮询（occupancy::start）。
 
     install_signal_handlers();

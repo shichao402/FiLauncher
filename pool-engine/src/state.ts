@@ -10,6 +10,13 @@ export type Lease = { until: string; tag?: string };
 export type SlotPhase = "ready" | "switching" | "retiring";
 export type RetiredStatus = "kept" | "purging" | "failed";
 
+export type VhdxSlotMeta = {
+  base: string;
+  child: string;
+  vhdxPath: string;
+  blockSizeMB: number;
+};
+
 export type RetiredSlot = {
   id: string;
   path: string;
@@ -18,6 +25,7 @@ export type RetiredSlot = {
   status: RetiredStatus;
   purgePid?: number;
   lastError?: string;
+  vhdx?: VhdxSlotMeta;
 };
 
 export type SlotOp = {
@@ -51,6 +59,8 @@ export type Slot = {
   holds?: Record<string, Hold>;
   /** 槽级自定义变量（可供维护工具命令/参数以 {slot.xxx} 引用）。 */
   variables?: Record<string, string>;
+  /** 可选差分 VHDX 子盘元信息。 */
+  vhdx?: VhdxSlotMeta;
 };
 
 export type HoldMode = "exclusive" | "attach";

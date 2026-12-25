@@ -6,7 +6,7 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { linkExists, linkTarget, removeLink, samePath } from "./archive";
-import { hasSlotLimit, loadConfig, saveStorageConfig, type StorageRoot } from "./config";
+import { hasSlotLimit, loadConfig, saveStorageConfig, saveVhdxConfig, type StorageRoot, type VhdxConfig } from "./config";
 import { inspectStorage, rootOf, selectSlotPath } from "./storage";
 import {
   acquireLock,
@@ -21,6 +21,7 @@ import {
   type PoolState,
   type RetiredSlot,
   type Slot,
+  type VhdxSlotMeta,
 } from "./state";
 import type { Pool } from "./pool";
 
@@ -164,6 +165,7 @@ export async function removeSlot(pool: Pool, slotId: string): Promise<string> {
       branch: slot.branch || "",
       removedAt: pool.now().toISOString(),
       status: "kept",
+      ...(slot.vhdx ? { vhdx: { ...slot.vhdx } } : {}),
     };
     state.retired = [...(state.retired ?? []), retired];
     return `已标记删除并将 ${slotId} 剔除出池（原目录 ${wc} 保留不动，不再由池管理）`;
@@ -197,6 +199,7 @@ export async function restoreRetiredSlot(pool: Pool, slotId: string): Promise<st
       url: "",
       phase: "ready",
       variables: {},
+      ...(entry.vhdx ? { vhdx: { ...entry.vhdx } } : {}),
     };
     state.slots.push(restored);
     return `已将 ${slotId}（${entry.path}）恢复回池`;
@@ -247,7 +250,7 @@ export async function beginPurgeRetired(
   pool: Pool,
   slotId: string,
   ownerPid: number,
-): Promise<{ id: string; path: string; branch: string }> {
+): Promise<{ id: string; path: string; branch: string; vhdx: VhdxSlotMeta | null }> {
   return mutate(pool.paths, (state) => {
     const list = state.retired ?? [];
     const entry = list.find((r) => r.id === slotId);
@@ -259,8 +262,111 @@ export async function beginPurgeRetired(
     entry.status = "purging";
     entry.purgePid = ownerPid;
     delete entry.lastError;
-    return { id: entry.id, path: safePath, branch: entry.branch || "" };
+    return { id: entry.id, path: safePath, branch: entry.branch || "", vhdx: entry.vhdx ? { ...entry.vhdx } : null };
   });
+}
+
+/** 绑定或清除槽位的差分 VHDX 子盘元信息。 */
+export async function bindSlotVhdx(pool: Pool, slotId: string, meta: VhdxSlotMeta | null): Promise<string> {
+  return mutate(pool.paths, (state) => {
+    const slot = state.slots.find((s) => s.id === slotId);
+    if (!slot) throw new Error(`槽位 ${slotId} 不存在`);
+    if (meta === null) {
+      delete slot.vhdx;
+      return `槽位 ${slotId} 已清除 VHDX 子盘绑定`;
+    }
+    if (!meta.base.trim() || !meta.child.trim() || !meta.vhdxPath.trim()) {
+      throw new Error("VHDX 元信息缺少 base / child / vhdxPath");
+    }
+    if (!Number.isInteger(meta.blockSizeMB) || meta.blockSizeMB < 1 || meta.blockSizeMB > 256) {
+      throw new Error(`VHDX blockSizeMB 不合法：${meta.blockSizeMB}`);
+    }
+    slot.vhdx = {
+      base: meta.base.trim(),
+      child: meta.child.trim(),
+      vhdxPath: meta.vhdxPath.trim(),
+      blockSizeMB: meta.blockSizeMB,
+    };
+    return `槽位 ${slotId} 已绑定 VHDX 子盘 ${slot.vhdx.base}/${slot.vhdx.child}（${slot.vhdx.blockSizeMB}MB）`;
+  });
+}
+
+function isUnderDir(filePath: string, dirPath: string): boolean {
+  const rel = path.relative(path.resolve(dirPath), path.resolve(filePath));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+export async function setVhdxConfig(
+  pool: Pool,
+  next: {
+    storeRoots: string[];
+    baseBlockSizeMB?: number;
+    childBlockSizeMB?: number;
+    defaultBaseSizeGB?: number;
+    createDirs?: boolean;
+  } | null,
+): Promise<string> {
+  const release = await acquireLock(pool.paths.lock);
+  try {
+    const current = loadConfig(pool.root);
+    const state = readState(pool.paths);
+    const bound = [
+      ...state.slots.filter((s) => s.vhdx).map((s) => ({ id: s.id, vhdxPath: s.vhdx!.vhdxPath })),
+      ...(state.retired ?? []).filter((r) => r.vhdx).map((r) => ({ id: r.id, vhdxPath: r.vhdx!.vhdxPath })),
+    ];
+    if (next === null) {
+      if (bound.length > 0) {
+        throw new Error(`仍有 ${bound.length} 个槽位绑定在差分 VHDX 上（${bound.map((b) => b.id).join("、")}），请先转回物理目录或清理后再关闭 [vhdx]`);
+      }
+      pool.config = saveVhdxConfig(pool.root, null);
+      return "已关闭工程池 [vhdx] 配置（磁盘上已有母盘文件保留不动）";
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of next.storeRoots) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      if (!path.isAbsolute(trimmed) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(trimmed))) {
+        throw new Error(`母盘目录应为本机绝对路径：${trimmed}`);
+      }
+      const norm = path.normalize(trimmed).replace(/[\\/]+$/, "");
+      const k = pathKey(norm);
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(norm);
+      }
+    }
+    if (deduped.length === 0) {
+      throw new Error("至少需要配置一个 VHDX 母盘目录");
+    }
+    const prevRoots = current.vhdx?.storeRoots ?? (current.vhdx ? [current.vhdx.storeRoot] : []);
+    for (const prev of prevRoots) {
+      const stillPresent = deduped.some((r) => pathKey(r) === pathKey(prev));
+      if (!stillPresent) {
+        const using = bound.filter((b) => isUnderDir(b.vhdxPath, prev));
+        if (using.length > 0) {
+          throw new Error(`母盘目录 ${prev} 下仍有槽位绑定（${using.map((b) => b.id).join("、")}），不能移除`);
+        }
+      }
+    }
+    if (next.createDirs !== false) {
+      for (const dir of deduped) {
+        ensureStorageDir(dir, true);
+      }
+    }
+    const cfg: VhdxConfig = {
+      storeRoot: deduped[0],
+      storeRoots: deduped,
+      baseBlockSizeMB: next.baseBlockSizeMB ?? current.vhdx?.baseBlockSizeMB ?? 4,
+      childBlockSizeMB: next.childBlockSizeMB ?? current.vhdx?.childBlockSizeMB ?? 1,
+      defaultBaseSizeGB: next.defaultBaseSizeGB ?? current.vhdx?.defaultBaseSizeGB ?? 1400,
+      maintRoot: path.join(deduped[0], ".maint"),
+    };
+    pool.config = saveVhdxConfig(pool.root, cfg);
+    return `已更新 [vhdx] 配置（${deduped.length} 个母盘目录，母盘块 ${cfg.baseBlockSizeMB}MB，子盘块 ${cfg.childBlockSizeMB}MB，默认上限 ${cfg.defaultBaseSizeGB} GiB）`;
+  } finally {
+    release();
+  }
 }
 
 /** 阶段 2 结束回调：目录已删空则从 retired 移除；未删完或取消则记录 failed 便于断点续删。 */

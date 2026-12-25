@@ -15,6 +15,7 @@ import type { Pool } from './lib/api';
 import { VariablesSettings } from './VariablesSettings';
 
 import { SlotsAdmin } from './SlotsAdmin';
+import { VhdxTreeSettings } from './VhdxTreeSettings';
 import { SchedulesSettings } from './SchedulesSettings';
 import { ConcurrencySettings } from './ConcurrencySettings';
 import { ProcessManager } from './ProcessManager';
@@ -1180,6 +1181,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
     {title:'工程管理',items:[
       {id:'projects',label:'工程卡片',icon:FolderOpen},
       {id:'pools',label:'工程池',icon:Layers},
+      {id:'vhdx',label:'母盘与派生',icon:GitBranch},
       {id:'sets',label:'项目集',icon:FolderKanban},
     ]},
     {title:'工具与编排',items:[
@@ -1203,8 +1205,8 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
   ]);
   const allItems=navGroups.flatMap(g=>g.items);
   // 工程卡片独立按单卡保存；软件更新与变量速查也不涉及设置：不显示“保存设置”。
-  const savable=section!=='update'&&section!=='projects'&&section!=='vars';
-  const workbenchSection=section==='projects'||section==='apps'||section==='sets'||section==='schedules';
+  const savable=section!=='update'&&section!=='projects'&&section!=='vars'&&section!=='vhdx';
+  const workbenchSection=section==='projects'||section==='apps'||section==='sets'||section==='schedules'||section==='vhdx';
   const draftWithGrace=useMemo(()=>({...draft,occupancy:{...draft.occupancy,graceMinutes:clampGrace(grace)}}),[draft,grace]);
   const isDirty=useMemo(()=>settingsFingerprint(draftWithGrace)!==settingsFingerprint(value),[draftWithGrace,value]);
 
@@ -1248,7 +1250,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
     return ok;
   },[onRemoveApp]);
 
-  const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
+  const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='vhdx'?'以树状拓扑直观管理工程池的 VHDX 隐藏母盘、分支派生路由规则与子盘生命周期；修改即时写入 pool.toml 与母盘清单。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
 
   return <div className="settings-layout">
     <nav className="settings-nav" aria-label="设置分类">
@@ -1282,6 +1284,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
       </div>
       <div className={`settings-body ${workbenchSection?'workbench':'scrollable'}`}>
         {section==='projects'&&<ProjectsSettings projects={projects} settings={value} initialProjectId={initialProjectId} onInitialProjectConsumed={onInitialProjectConsumed} onSaveProject={onSaveProject} onRemoveProject={onRemoveProject} onAddProject={onAddProject} onOpenSet={setId=>{setTargetSetId(setId);setSection('sets');}} onCopy={onCopy}/>}
+        {section==='vhdx'&&<VhdxTreeSettings pools={value.pools} onError={onError}/>}
         {section==='apps'&&<ToolsSettings draft={draft} setDraft={setDraft} paramHistory={paramHistory} onRemoveApp={handleRemoveApp} onError={onError} onNotice={onNotice}/>}
         {section==='sets'&&<SetsSettings draft={draft} setDraft={setDraft} initialSetId={targetSetId} onInitialSetConsumed={()=>setTargetSetId(null)}/>}
         {section==='schedules'&&<SchedulesSettings draft={draft} saved={value} setDraft={setDraft} view={schedulesView} onRun={onRunSchedule} onViewTask={onViewTask}/>}
@@ -1315,7 +1318,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
                     <input aria-label="挂载后钩子" value={(p.postMountTools??[]).join(', ')} placeholder="例如：my-rider-config" onChange={e=>{const list=e.target.value.split(/[\s,，]+/).map(s=>s.trim()).filter(Boolean);patch({postMountTools:list.length?list:undefined});}}/>
                   </Field>
                 </div>
-                {value.pools.some(savedPool=>savedPool.id===p.id&&normalizeRoot(savedPool.root)===normalized)&&<SlotsAdmin key={`${p.id}:${normalized}:slots`} id={p.id} onError={onError}/>}
+                {value.pools.some(savedPool=>savedPool.id===p.id&&normalizeRoot(savedPool.root)===normalized)&&<SlotsAdmin key={`${p.id}:${normalized}:slots`} id={p.id} onError={onError} onOpenVhdx={()=>setSection('vhdx')}/>}
                 <div className="edit-actions">
                   <Button size="sm" variant="ghost" onClick={()=>setDraft({...draft,pools:draft.pools.filter((_,i)=>i!==index)})}><Trash2 size={13}/>移除此工程池</Button></div></div>;})}
             <div style={{marginTop:14}}><Button size="sm" onClick={()=>setDraft({...draft,pools:[...draft.pools,{id:`pool-${Date.now().toString(36)}`,label:'新工程池',root:''}]})}><Plus size={13}/>添加工程池</Button></div></>}

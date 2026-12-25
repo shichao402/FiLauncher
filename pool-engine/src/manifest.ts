@@ -142,6 +142,33 @@ const slotEdit: ToolManifest = {
   kind: "action", idempotent: true, supportsDryRun: true, supportsResultJson: true,
   params: [slotParam, slotVars],
 };
+const slotBindVhdx: ToolManifest = {
+  id: "slot-bind-vhdx", displayName: "绑定槽位 VHDX 子盘",
+  description: "在 state.json 中记录或清除槽位关联的差分 VHDX 子盘元信息",
+  kind: "action", idempotent: true, supportsDryRun: true, supportsResultJson: true,
+  params: [
+    slotParam,
+    { name: "base", type: "string", label: "隐藏母盘键名" },
+    { name: "child", type: "string", label: "子盘名称" },
+    { name: "vhdxPath", type: "string", label: "子盘文件绝对路径" },
+    { name: "blockSizeMb", type: "number", label: "子盘块大小（MB）" },
+    { name: "clear", type: "boolean", default: false, label: "清除绑定" },
+  ],
+};
+
+const vhdxConfigSet: ToolManifest = {
+  id: "vhdx-config-set", displayName: "配置 VHDX 隐藏母盘策略",
+  description: "启用、修改或关闭 pool.toml 的 [vhdx] 段（支持多母盘目录 storeRoots）",
+  kind: "action", idempotent: true, supportsDryRun: true, supportsResultJson: true,
+  params: [
+    { name: "storeRoots", type: "string", label: "母盘目录列表（JSON 字符串数组）" },
+    { name: "baseBlockSizeMb", type: "number", label: "母盘块大小（MB）" },
+    { name: "childBlockSizeMb", type: "number", label: "子盘块大小（MB）" },
+    { name: "defaultBaseSizeGb", type: "number", label: "默认母盘上限（GiB）" },
+    { name: "createDirs", type: "boolean", default: true, label: "目录不存在时自动创建" },
+    { name: "clear", type: "boolean", default: false, label: "关闭 [vhdx]" },
+  ],
+};
 
 const storageAdd: ToolManifest = {
   id: "storage-add", displayName: "新增存储目录",
@@ -178,6 +205,6 @@ export const manifest: ToolsetManifest = {
   runtime: "node",
   entry: "dist/pack.mjs",
   tools: [candidates, occupied, status, plan, claim, complete, abandon, release, hold, unhold, setLink, gc,
-    diskFree, slotAdd, slotRemove, slotRestore, slotForget, slotPurgeBegin, slotPurgeFinish, slotEdit,
+    diskFree, slotAdd, slotRemove, slotRestore, slotForget, slotPurgeBegin, slotPurgeFinish, slotEdit, slotBindVhdx, vhdxConfigSet,
     storageAdd, storageUpdate, storageRemove],
 };

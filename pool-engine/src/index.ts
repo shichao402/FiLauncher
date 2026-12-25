@@ -15,6 +15,7 @@ import {
   addStorageRoot,
   assertSlotId,
   beginPurgeRetired,
+  bindSlotVhdx,
   disksFree,
   editSlotVariables,
   finishPurgeRetired,
@@ -23,6 +24,7 @@ import {
   removeSlot,
   removeStorageRoot,
   restoreRetiredSlot,
+  setVhdxConfig,
   updateStorageRoot,
 } from "./slots_admin";
 
@@ -134,6 +136,20 @@ export async function run(toolId: string, rawParams: Record<string, unknown> | u
         : await editSlotVariables(pool, slot, parseVars(typeof params.vars === "string" ? params.vars : ""));
       return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
     }
+    case "slot-bind-vhdx": {
+      const pool = openPool(ctx);
+      const slot = String(params.slot ?? "");
+      assertSlotId(slot);
+      const summary = params.clear === true
+        ? await bindSlotVhdx(pool, slot, null)
+        : await bindSlotVhdx(pool, slot, {
+            base: String(params.base ?? ""),
+            child: String(params.child ?? ""),
+            vhdxPath: String(params.vhdxPath ?? ""),
+            blockSizeMB: Number(params.blockSizeMb ?? 1),
+          });
+      return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
+    }
     case "slot-purge-begin": {
       const pool = openPool(ctx);
       const slot = String(params.slot ?? "");
@@ -150,6 +166,32 @@ export async function run(toolId: string, rawParams: Record<string, unknown> | u
       const ok = params.ok === true;
       const err = typeof params.error === "string" ? params.error : undefined;
       const summary = await finishPurgeRetired(pool, slot, ok, err);
+      return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
+    }
+    case "vhdx-config-set": {
+      const pool = openPool(ctx);
+      if (params.clear === true) {
+        const summary = await setVhdxConfig(pool, null);
+        return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
+      }
+      const rawRoots = typeof params.storeRoots === "string" ? params.storeRoots : "[]";
+      let storeRoots: string[];
+      try {
+        const parsed = JSON.parse(rawRoots);
+        if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string")) {
+          throw new Error("须为字符串数组");
+        }
+        storeRoots = parsed;
+      } catch {
+        throw new UsageError("--store-roots 须为 JSON 字符串数组");
+      }
+      const summary = await setVhdxConfig(pool, {
+        storeRoots,
+        baseBlockSizeMB: params.baseBlockSizeMb === undefined ? undefined : Number(params.baseBlockSizeMb),
+        childBlockSizeMB: params.childBlockSizeMb === undefined ? undefined : Number(params.childBlockSizeMb),
+        defaultBaseSizeGB: params.defaultBaseSizeGb === undefined ? undefined : Number(params.defaultBaseSizeGb),
+        createDirs: params.createDirs !== false,
+      });
       return { detail: summary, code: 0, summary, pool: poolView(pool, readState(pool.paths)) };
     }
     case "storage-add":

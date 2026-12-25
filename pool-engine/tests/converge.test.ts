@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { backupMatcher, preserveAncestorMatcher, preserveMatcher, type BackupPolicy } from '../src/cleanup-policy';
 import { presentPreserved, PreservedCollision } from '../src/cleanup';
+import { SvnStatusXmlStream } from '../shared/svn-status';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,5 +56,23 @@ describe('backup matching', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('SvnStatusXmlStream', () => {
+  it('parses multi-line entries and split tags across chunks without buffering full XML', () => {
+    const stream = new SvnStatusXmlStream();
+    const xmlChunks = [
+      '<?xml version="1.0"?>\n<status>\n<target path="D:\\demo">\n<ent',
+      'ry path="D:\\demo\\src\\a.cpp">\n<wc-status item="modified" props="none" wc-locked="true">\n</wc-status>\n</en',
+      'try>\n<entry path="D:\\demo\\tmp\\b.txt"><wc-status item="unversioned" props="none"/></entry><entry path="D:\\demo\\c.txt">\n',
+      '<wc-status item="missing" props="none"/>\n</entry>\n</target>\n</status>\n',
+    ];
+    for (const chunk of xmlChunks) stream.push(chunk);
+    const items = stream.finish();
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ path: 'D:/demo/src/a.cpp', item: 'modified', wcLocked: true });
+    expect(items[1]).toMatchObject({ path: 'D:/demo/tmp/b.txt', item: 'unversioned' });
+    expect(items[2]).toMatchObject({ path: 'D:/demo/c.txt', item: 'missing' });
   });
 });

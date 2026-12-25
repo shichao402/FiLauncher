@@ -44,8 +44,40 @@ pub fn view(engine: &Engine, root: &str) -> Result<Value, String> {
         "retired": retired,
         "disks": disks,
         "maxSlots": pool.get("maxSlots").cloned().unwrap_or(json!(null)),
-        "storage": pool.get("storage").cloned().unwrap_or(json!({}))
+        "storage": pool.get("storage").cloned().unwrap_or(json!({})),
+        "vhdxConfig": pool.get("vhdx").cloned().unwrap_or(json!(null)),
     }))
+}
+
+/// 后台启动时触发一次 VHDX 自动重挂（Windows 重启后自动恢复已登记子盘挂载，不阻塞启动）。
+pub fn start_vhdx_reconcile(state: &Shared) {
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let settings = match state.model.lock() {
+            Ok(m) => m.settings.clone(),
+            Err(_) => return,
+        };
+        let has_pools = settings["pools"].as_array().is_some_and(|a| !a.is_empty());
+        if !has_pools { return; }
+        let req = json!({
+            "action": "vhdx-reconcile-mounts",
+            "settings": settings,
+            "project": {"id": "vhdx-reconcile", "origin": "tool"},
+        });
+        match crate::tasks::run_sync_action(&state, req, 120) {
+            Ok(val) => {
+                let res = &val;
+                let remounted = res["remounted"].as_array().map(|a| a.len()).unwrap_or(0);
+                let errors = res["errors"].as_array().map(|a| a.len()).unwrap_or(0);
+                if remounted > 0 || errors > 0 {
+                    eprintln!("[vhdx] reconcile-mounts: remounted={remounted} errors={errors}");
+                }
+            }
+            Err(err) => {
+                eprintln!("[vhdx] reconcile-mounts skipped/failed: {err}");
+            }
+        }
+    });
 }
 
 /// POST：同步操作 add / remove(标记剔除) / restore / forget / edit / open-dir / storage-add / storage-update / storage-remove。
@@ -189,6 +221,145 @@ fn sync_view_to_model(state: &Shared, root: &str, view_val: &Value) {
     }
 }
 
+fn active_vhdx_tasks(state: &Shared, root: &str) -> Vec<Value> {
+    let key = crate::domain::root_key(root);
+    let Ok(m) = state.model.lock() else { return vec![]; };
+    m.tasks.values()
+        .filter(|t| {
+            matches!(t["state"].as_str(), Some("queued" | "working"))
+                && t["poolKey"].as_str() == Some(key.as_str())
+                && matches!(t["action"].as_str(), Some("vhdx-convert" | "vhdx-detach" | "vhdx-base-compact"))
+        })
+        .map(|t| json!({
+            "id": t["id"],
+            "action": t["action"],
+            "toolLabel": t["toolLabel"],
+            "branch": t["branch"],
+            "state": t["state"],
+            "message": t["message"],
+            "logId": t["logId"],
+        }))
+        .collect()
+}
+
+fn attach_vhdx_view(state: &Shared, root: &str, v: &mut Value) {
+    let has_cfg = v.get("vhdxConfig").is_some_and(|c| c.is_object());
+    if !has_cfg { return; }
+    let settings = match state.model.lock() {
+        Ok(m) => m.settings.clone(),
+        Err(_) => return,
+    };
+    let req = json!({
+        "action": "vhdx-base-list",
+        "poolRoot": root,
+        "settings": settings,
+        "project": {"id": "vhdx-base-list", "origin": "tool"},
+    });
+    let active_tasks = active_vhdx_tasks(state, root);
+    if let Ok(resp) = crate::tasks::run_sync_action(state, req, 30) {
+        let res = &resp;
+        v["vhdx"] = json!({
+            "config": res.get("config").cloned().unwrap_or_else(|| v["vhdxConfig"].clone()),
+            "roots": res.get("roots").cloned().unwrap_or_else(|| json!([])),
+            "bases": res.get("bases").cloned().unwrap_or_else(|| json!([])),
+            "nextBaseKey": res.get("nextBaseKey").cloned().unwrap_or(Value::Null),
+            "activeTasks": active_tasks,
+        });
+    } else {
+        v["vhdx"] = json!({
+            "config": v["vhdxConfig"].clone(),
+            "roots": [],
+            "bases": [],
+            "nextBaseKey": Value::Null,
+            "activeTasks": active_tasks,
+        });
+    }
+}
+
+fn start_vhdx_async_task(
+    state: &Shared,
+    pool_id: &str,
+    pool_label: &str,
+    root: &str,
+    engine: &Engine,
+    action: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let settings = {
+        let m = state.model.lock().map_err(|_| "状态锁异常")?;
+        m.settings.clone()
+    };
+    let current = view(engine, root)?;
+    let (py_action, label, project_id, branch, extra) = match action {
+        "vhdx-convert" => {
+            let slot = body["slot"].as_str().unwrap_or("").trim();
+            validate_slot_id(slot)?;
+            let mut ex = json!({"slot": slot});
+            for k in ["existingBaseKey", "baseKey", "storeRoot", "storeDir", "branch", "matchPatterns", "label", "tags", "note", "sizeGB", "baseBlockSizeMB", "childBlockSizeMB", "allowDirty", "cleanupBackup"] {
+                if let Some(val) = body.get(k) {
+                    ex[k] = val.clone();
+                }
+            }
+            let slot_branch = current["slots"].as_array().into_iter().flatten()
+                .find(|s| s["id"].as_str() == Some(slot))
+                .and_then(|s| s["branch"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            ("vhdx-convert", format!("转换 {slot} 为 VHDX"), format!("vhdx-convert:{pool_id}:{slot}"), slot_branch, ex)
+        }
+        "vhdx-detach" => {
+            let slot = body["slot"].as_str().unwrap_or("").trim();
+            validate_slot_id(slot)?;
+            let confirm = body["confirmSlot"].as_str().unwrap_or("").trim();
+            if confirm != slot {
+                return Err(format!("二次确认未通过：请输入准确的槽位编号 {slot}"));
+            }
+            let slot_branch = current["slots"].as_array().into_iter().flatten()
+                .find(|s| s["id"].as_str() == Some(slot))
+                .and_then(|s| s["branch"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            ("vhdx-detach", format!("{slot} 转回物理目录"), format!("vhdx-detach:{pool_id}:{slot}"), slot_branch, json!({"slot": slot}))
+        }
+        "vhdx-compact" => {
+            let base_key = body["baseKey"].as_str().unwrap_or("").trim();
+            if base_key.is_empty() { return Err("缺少 baseKey".into()); }
+            let mut ex = json!({"baseKey": base_key});
+            if let Some(sd) = body.get("storeDir") { ex["storeDir"] = sd.clone(); }
+            ("vhdx-base-compact", format!("合并母盘 {base_key} 增量链"), format!("vhdx-compact:{pool_id}:{base_key}"), base_key.to_owned(), ex)
+        }
+        _ => return Err("不支持的异步 VHDX 操作".into()),
+    };
+    let mut req = json!({
+        "action": py_action,
+        "poolRoot": root,
+        "timeoutSec": 21600,
+        "label": label,
+        "project": {
+            "id": project_id,
+            "origin": "tool",
+            "name": format!("{pool_label} · {label}"),
+            "branch": branch,
+            "poolId": pool_id,
+            "poolRoot": root,
+        },
+        "settings": settings,
+    });
+    if let (Some(dst), Some(src)) = (req.as_object_mut(), extra.as_object()) {
+        for (k, val) in src { dst.insert(k.clone(), val.clone()); }
+    }
+    let receipt = crate::tasks::start(state, req)?;
+    let task_id = receipt["taskId"].as_str().unwrap_or("").to_owned();
+    let mut v = current;
+    attach_vhdx_view(state, root, &mut v);
+    Ok(json!({
+        "ok": true,
+        "taskId": task_id,
+        "summary": format!("已启动后台任务「{label}」，可在工具日志查看进度或随时取消"),
+        "view": v,
+    }))
+}
+
 pub fn dispatch(state: &Shared, method: &str, id: &str, body: Value) -> Result<Value, String> {
     let (root, label, engine) = {
         let m = state.model.lock().map_err(|_| "状态锁异常")?;
@@ -200,16 +371,140 @@ pub fn dispatch(state: &Shared, method: &str, id: &str, body: Value) -> Result<V
     };
     match method {
         "GET" => {
-            let v = view(&engine, &root)?;
+            let mut v = view(&engine, &root)?;
             sync_view_to_model(state, &root, &v);
+            attach_vhdx_view(state, &root, &mut v);
             Ok(v)
         }
         "POST" => {
-            if body["action"].as_str() == Some("purge") {
+            let action = body["action"].as_str().unwrap_or("");
+            if action == "purge" {
                 return start_purge(state, id, &label, &root, &engine, &body);
             }
-            let res = apply(&engine, &root, &body)?;
-            if res["view"].is_object() { sync_view_to_model(state, &root, &res["view"]); }
+            if matches!(action, "vhdx-convert" | "vhdx-detach" | "vhdx-compact") {
+                return start_vhdx_async_task(state, id, &label, &root, &engine, action, &body);
+            }
+            if matches!(action, "vhdx-config-set" | "vhdx-config-clear") {
+                let mut opts: Vec<String> = Vec::new();
+                if action == "vhdx-config-clear" {
+                    opts.push("--clear".into());
+                } else {
+                    let roots = body["storeRoots"].as_array()
+                        .ok_or("storeRoots 须为非空字符串数组")?;
+                    let roots_str = serde_json::to_string(roots).map_err(|e| e.to_string())?;
+                    opts.push("--store-roots".into());
+                    opts.push(roots_str);
+                    if let Some(n) = body["baseBlockSizeMB"].as_u64() {
+                        opts.push("--base-block-size-mb".into());
+                        opts.push(n.to_string());
+                    }
+                    if let Some(n) = body["childBlockSizeMB"].as_u64() {
+                        opts.push("--child-block-size-mb".into());
+                        opts.push(n.to_string());
+                    }
+                    if let Some(n) = body["defaultBaseSizeGB"].as_u64() {
+                        opts.push("--default-base-size-gb".into());
+                        opts.push(n.to_string());
+                    }
+                    if body["createDirs"].as_bool() == Some(false) {
+                        opts.push("--create-dirs=false".into());
+                    } else {
+                        opts.push("--create-dirs".into());
+                    }
+                }
+                let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+                let payload = engine_call(&engine, &root, "vhdx-config-set", &refs)?;
+                let mut v = view(&engine, &root)?;
+                sync_view_to_model(state, &root, &v);
+                attach_vhdx_view(state, &root, &mut v);
+                return Ok(json!({
+                    "ok": true,
+                    "summary": payload.get("summary").and_then(|s| s.as_str()).unwrap_or("已更新 [vhdx] 配置"),
+                    "view": v,
+                }));
+            }
+            if matches!(action, "vhdx-reset" | "vhdx-audit" | "vhdx-base-meta" | "vhdx-base-delete" | "vhdx-child-destroy") {
+                let settings = {
+                    let m = state.model.lock().map_err(|_| "状态锁异常")?;
+                    m.settings.clone()
+                };
+                let (py_action, extra) = match action {
+                    "vhdx-reset" => {
+                        let slot = body["slot"].as_str().unwrap_or("").trim();
+                        validate_slot_id(slot)?;
+                        let mut ex = json!({"slot": slot});
+                        if let Some(bs) = body.get("blockSizeMB").and_then(|v| v.as_u64()) {
+                            ex["blockSizeMB"] = json!(bs);
+                        }
+                        ("vhdx-slot-reset", ex)
+                    }
+                    "vhdx-audit" => {
+                        let slot = body["slot"].as_str().unwrap_or("").trim();
+                        validate_slot_id(slot)?;
+                        let skip_file_map = body.get("skipFileMap").and_then(|v| v.as_bool()).unwrap_or(true);
+                        ("vhdx-slot-audit", json!({"slot": slot, "top": 15, "skipFileMap": skip_file_map}))
+                    }
+                    "vhdx-base-meta" => {
+                        let base_key = body["baseKey"].as_str().unwrap_or("").trim();
+                        if base_key.is_empty() { return Err("缺少 baseKey".into()); }
+                        let mut ex = json!({"baseKey": base_key});
+                        for k in ["storeDir", "branch", "matchPatterns", "label", "tags", "note"] {
+                            if let Some(val) = body.get(k) { ex[k] = val.clone(); }
+                        }
+                        ("vhdx-base-meta", ex)
+                    }
+                    "vhdx-base-delete" => {
+                        let base_key = body["baseKey"].as_str().unwrap_or("").trim();
+                        let confirm = body["confirmBaseKey"].as_str().unwrap_or("").trim();
+                        if base_key.is_empty() || confirm != base_key {
+                            return Err(format!("二次确认未通过：请输入准确的母盘名称 {base_key}"));
+                        }
+                        let mut ex = json!({"baseKey": base_key, "confirmBaseKey": confirm});
+                        if let Some(sd) = body.get("storeDir") { ex["storeDir"] = sd.clone(); }
+                        ("vhdx-base-delete", ex)
+                    }
+                    _ => {
+                        let base_key = body["baseKey"].as_str().unwrap_or("").trim();
+                        let child = body["child"].as_str().unwrap_or("").trim();
+                        let confirm = body["confirmChild"].as_str().unwrap_or("").trim();
+                        if base_key.is_empty() || child.is_empty() || confirm != child {
+                            return Err(format!("二次确认未通过：请输入准确的子盘名称 {child}"));
+                        }
+                        let mut ex = json!({"baseKey": base_key, "child": child, "confirmChild": confirm});
+                        if let Some(sd) = body.get("storeDir") { ex["storeDir"] = sd.clone(); }
+                        ("vhdx-child-destroy", ex)
+                    }
+                };
+                let mut req = json!({
+                    "action": py_action,
+                    "poolRoot": root,
+                    "settings": settings,
+                    "project": {"id": format!("vhdx:{id}"), "origin": "tool"},
+                });
+                if let (Some(dst), Some(src)) = (req.as_object_mut(), extra.as_object()) {
+                    for (k, val) in src { dst.insert(k.clone(), val.clone()); }
+                }
+                let resp = crate::tasks::run_sync_action(state, req, 120)?;
+                let mut v = view(&engine, &root)?;
+                sync_view_to_model(state, &root, &v);
+                attach_vhdx_view(state, &root, &mut v);
+                let mut out = json!({
+                    "ok": true,
+                    "summary": resp["summary"].as_str().unwrap_or("完成"),
+                    "view": v,
+                });
+                if let Some(audit) = resp.get("audit") {
+                    out["audit"] = audit.clone();
+                }
+                return Ok(out);
+            }
+            let mut res = apply(&engine, &root, &body)?;
+            if res["view"].is_object() {
+                sync_view_to_model(state, &root, &res["view"]);
+                let mut v = res["view"].clone();
+                attach_vhdx_view(state, &root, &mut v);
+                res["view"] = v;
+            }
             Ok(res)
         }
         _ => Err("接口或方法不存在".into()),

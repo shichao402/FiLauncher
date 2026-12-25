@@ -6,7 +6,7 @@ import path from "node:path";
 import { archiveStamp, createArchiveDir, toRelativePatch } from "../shared/svn-archive";
 import { parseStatusItems } from "../shared/svn-status";
 import { branchDirName, type PoolPaths } from "./state";
-import { svn, svnStatus, type StatusSummary, type SvnCtx } from "./svn";
+import { svn, svnStatus, svnStatusItems, type StatusSummary, type SvnCtx } from "./svn";
 
 export { archiveStamp, toRelativePatch };
 
@@ -91,9 +91,8 @@ export async function archiveChanges(
 
 /** 槽位易主时移走未纳管内容。留在同一卷只需重命名，不复制大型构建产物，也不随补丁自动过期。 */
 export async function detachLocalArtifacts(ctx: SvnCtx, paths: PoolPaths, wc: string, branch: string, now: Date, copy?: string, preserve: (rel: string) => boolean = () => false): Promise<string | undefined> {
-  const { stdout } = await svn(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(600_000, ctx.timeoutMs) });
+  const entries = await svnStatusItems(ctx, ["status", "--xml", "--no-ignore", wc], { timeoutMs: Math.min(600_000, ctx.timeoutMs) });
   const root = realpathSync(wc);
-  const entries = parseStatusItems(stdout);
   const within = (parent: string, child: string) => {
     const rel = path.relative(parent, child);
     return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
