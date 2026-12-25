@@ -289,6 +289,33 @@ class LauncherCtlTests(unittest.TestCase):
         self.assertEqual(rc3, launcher_ctl.EXIT_OK)
         self.assertEqual(out3.strip(), "D:/Pool/work/trunk-verify")
 
+    def test_resolve_target_revision_and_all_table_column(self) -> None:
+        def handle_resolve(_p: str, body: dict[str, Any]):
+            return 200, {
+                "ok": True,
+                "project": {"id": "c-near"},
+                "workspace": {"projectId": "c-near", "revision": 891200},
+                "hold": None,
+                "candidates": [
+                    {"projectId": "c-near", "name": "near", "branch": "trunk", "revision": 891200, "linkName": "s05", "workcopyType": "full", "state": "ready", "occupied": False},
+                    {"projectId": "c-far", "name": "far", "branch": "trunk", "revision": 867933, "linkName": "s06", "workcopyType": "full", "state": "ready", "occupied": False},
+                ],
+            }
+
+        self.srv.route("POST", "/api/projects/resolve", handle_resolve)
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "resolve",
+            "--branch", "trunk",
+            "--target-revision", "891263",
+            "--all",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertEqual(self.srv.requests[-1]["body"]["targetRevision"], 891263)
+        self.assertIn("REVISION", out)
+        self.assertIn("891200", out)
+        self.assertIn("867933", out)
+
     def test_resolve_error_codes_map_to_deterministic_exits(self) -> None:
         cases = [
             ("NO_MATCHING_WORKSPACE", launcher_ctl.EXIT_NO_MATCHING),

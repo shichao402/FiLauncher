@@ -998,6 +998,9 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
             payload["label"] = args.label
     if args.all:
         payload["all"] = True
+    if args.target_revision is not None:
+        validate_positive_int(args.target_revision, "--target-revision")
+        payload["targetRevision"] = args.target_revision
 
     http_timeout = args.timeout if args.timeout is not None else (
         DEFAULT_PREPARE_TIMEOUT if args.prepare else DEFAULT_HTTP_TIMEOUT
@@ -1035,6 +1038,7 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
                 str(c.get("projectId") or ""),
                 str(c.get("name") or ""),
                 str(c.get("branch") or ""),
+                "" if c.get("revision") is None else str(c.get("revision")),
                 str(c.get("linkName") or ""),
                 str(c.get("workcopyType") or ""),
                 str(c.get("state") or ""),
@@ -1043,7 +1047,7 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
             for c in data["candidates"]
             if isinstance(c, dict)
         ]
-        print(_format_table(["PROJECT_ID", "NAME", "BRANCH", "LINK", "TYPE", "STATE", "OCCUPIED"], rows))
+        print(_format_table(["PROJECT_ID", "NAME", "BRANCH", "REVISION", "LINK", "TYPE", "STATE", "OCCUPIED"], rows))
     else:
         hold_info = data.get("hold") if isinstance(data, dict) and isinstance(data.get("hold"), dict) else None
         print(_format_workspace_human(ws, hold=hold_info))
@@ -2006,6 +2010,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resolve.add_argument("--owner-pid", type=int, default=None, help="可选属主 PID（不传则仅用 TTL 租约，避免短命 shell PID 误回收）")
     p_resolve.add_argument("--label", default="", help="保护说明标签")
     p_resolve.add_argument("--all", action="store_true", help="只读返回全部匹配候选")
+    p_resolve.add_argument("--target-revision", dest="target_revision", type=int, default=None, help="目标 SVN 版本号（优先选 revision 最接近的空闲槽位）")
     p_resolve.add_argument("--print-work-path", action="store_true", help="仅打印 workPath 纯路径字符串")
     p_resolve.add_argument("--print-physical-path", action="store_true", help="仅打印 physicalPath 纯路径字符串")
     p_resolve.add_argument("--timeout", type=float, default=None, help="HTTP 请求超时（秒）")

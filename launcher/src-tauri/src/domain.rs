@@ -2160,6 +2160,7 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
                 "id": "string?", "linkName": "string?", "branch": "string?", "workcopyType": "tiny|full?",
                 "tags": "string[]?", "poolId": "string?", "name": "string?", "origin": "pool|direct?",
                 "idleOnly": "bool (default false)", "claimable": "bool (default false)", "unclaimedOnly": "bool (default false)",
+                "targetRevision": "uint64? (优先选 SVN revision 最接近的空闲槽位)",
                 "holder": "string? (配合 idleOnly 忽略自身锁)",
                 "mode": "exclusive|attach (default exclusive)", "requireClean": "bool (default false)",
                 "allowUnmounted": "bool?", "autoPrepare": "bool?", "hold": "bool?", "ttl": "string (default 30m, max 8h)",
@@ -2168,7 +2169,7 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
             "cliExamples": [
                 format!("launcher-ctl resolve --link {link_hint} --json"),
                 "launcher-ctl resolve --claimable --unclaimed-only --idle-only --json",
-                "launcher-ctl resolve --branch trunk --type full --idle-only --require-clean --hold --holder agent-ci:run1 --ttl 30m --json",
+                "launcher-ctl resolve --branch trunk --type full --target-revision 891263 --idle-only --hold --holder agent-ci:run1 --ttl 30m --json",
                 format!("launcher-ctl resolve --link {link_hint} --print-physical-path")
             ],
             "errorCodes": ["NO_MATCHING_WORKSPACE", "WORKSPACE_BUSY", "SEAT_OCCUPIED", "WORKSPACE_UNMOUNTED", "WORKSPACE_DIRTY", "INVALID_PARAMS"]
@@ -2447,6 +2448,7 @@ fn build_candidate_summary(card: &Value) -> Value {
         "projectId": card["id"].as_str().unwrap_or(""),
         "name": card["name"].as_str().unwrap_or(""),
         "branch": branch,
+        "revision": card["inspection"]["revision"].clone(),
         "linkName": card_workspace_link_name(card),
         "workcopyType": card["workcopyType"].as_str().unwrap_or(""),
         "state": card["inspection"]["state"].as_str().unwrap_or("unchecked"),
@@ -2476,6 +2478,35 @@ struct ResolveQuery {
     auto_prepare: bool,
     hold: bool,
     all: bool,
+    target_revision: Option<u64>,
+}
+
+fn opt_u64(body: &Value, key: &str) -> Result<Option<u64>, String> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 {
+                    return Err(format!("[INVALID_PARAMS] 字段 {key} 须为正整数"));
+                }
+                Ok(Some(u))
+            } else {
+                Err(format!("[INVALID_PARAMS] 字段 {key} 须为正整数"))
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            let u = t.parse::<u64>().map_err(|_| format!("[INVALID_PARAMS] 字段 {key} 须为正整数"))?;
+            if u == 0 {
+                return Err(format!("[INVALID_PARAMS] 字段 {key} 须为正整数"));
+            }
+            Ok(Some(u))
+        }
+        _ => Err(format!("[INVALID_PARAMS] 字段 {key} 须为正整数")),
+    }
 }
 
 fn opt_trimmed_str(body: &Value, key: &str) -> Result<Option<String>, String> {
@@ -2554,6 +2585,7 @@ fn parse_resolve_query(body: &Value) -> Result<ResolveQuery, String> {
         auto_prepare: opt_bool(body, "autoPrepare")?,
         hold: opt_bool(body, "hold")?,
         all: opt_bool(body, "all")?,
+        target_revision: opt_u64(body, "targetRevision")?,
     })
 }
 
@@ -2662,8 +2694,15 @@ fn resolve_candidates_in_model(m: &Model, query: &ResolveQuery, verify_fs: bool)
         } else {
             1
         };
+        let (rev_missing_rank, rev_distance): (u8, u64) = match query.target_revision {
+            Some(target) => match card["inspection"]["revision"].as_u64() {
+                Some(rev) => (0, rev.abs_diff(target)),
+                None => (1, u64::MAX),
+            },
+            None => (0, 0),
+        };
         let pinned_rank: u8 = if card["pinned"] == true { 0 } else { 1 };
-        (state_rank, busy_rank, claimed_rank, link_rank, pinned_rank, *idx)
+        (state_rank, busy_rank, claimed_rank, rev_missing_rank, rev_distance, link_rank, pinned_rank, *idx)
     });
     Ok(matched.into_iter().map(|(_, card)| card).collect())
 }
@@ -5707,6 +5746,19 @@ mod tests {
         assert!(resolve_candidates_in_model(&m, &q_none, false).unwrap_err().starts_with("[NO_MATCHING_WORKSPACE]"));
         assert!(parse_resolve_query(&json!({"origin": "invalid"})).err().unwrap().starts_with("[INVALID_PARAMS]"));
         assert!(parse_resolve_query(&json!({"tags": "not-array"})).err().unwrap().starts_with("[INVALID_PARAMS]"));
+        assert!(parse_resolve_query(&json!({"targetRevision": -1})).err().unwrap().starts_with("[INVALID_PARAMS]"));
+        assert!(parse_resolve_query(&json!({"targetRevision": 0})).err().unwrap().starts_with("[INVALID_PARAMS]"));
+        assert!(parse_resolve_query(&json!({"targetRevision": "abc"})).err().unwrap().starts_with("[INVALID_PARAMS]"));
+
+        // 7) candidate summary 透出 revision，targetRevision 优先选最接近的空闲槽位（且不突破 state/busy/claimed）
+        let q_rev = parse_resolve_query(&json!({"branch": "trunk", "idleOnly": true, "targetRevision": 867912})).unwrap();
+        let rev_ranked = resolve_candidates_in_model(&m, &q_rev, false).unwrap();
+        let rev_order: Vec<&str> = rev_ranked.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(rev_order[0], "c-idle-default", "867910 距 867912 最近，应排在 867933 之前");
+        assert_eq!(rev_order[1], "c-idle-custom");
+        assert_eq!(build_candidate_summary(&rev_ranked[0])["revision"], json!(867910));
+        assert_eq!(build_candidate_summary(&rev_ranked[1])["revision"], json!(867933));
+        assert_eq!(build_candidate_summary(&rev_ranked[2])["revision"], Value::Null);
     }
 
     #[test] fn parse_svn_dirty_lines_ignores_ignore_changelists() {
