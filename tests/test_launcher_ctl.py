@@ -1044,6 +1044,65 @@ class LauncherCtlTests(unittest.TestCase):
         self.assertIn("12.5->0.05G", out_t)
         self.assertIn("4321", out_t)
 
+    def test_resolve_auto_expand_sends_params_and_preserves_expanded(self) -> None:
+        self.srv.route("POST", "/api/projects/resolve", lambda _p, _b: (200, {
+            "ok": True,
+            "expanded": True,
+            "project": {"id": "card-auto-1"},
+            "workspace": {
+                "projectId": "card-auto-1",
+                "name": "trunk-auto-1",
+                "linkName": "trunk-auto-1",
+                "branch": "trunk",
+                "physicalPath": "G:/Slots/s07",
+                "workPath": "D:/Pool/work/trunk-auto-1",
+                "state": "ready",
+            },
+            "hold": {"ok": True, "holdId": "filauncher-agent:h1", "holder": "h1"},
+        }))
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "resolve", "--pool", "full", "--branch", "trunk", "--idle-only",
+            "--auto-expand", "--max-branch-slots", "3", "--hold", "--holder", "h1", "--json",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        sent = self.srv.requests[-1]["body"]
+        self.assertEqual(sent["poolId"], "full")
+        self.assertEqual(sent["branch"], "trunk")
+        self.assertTrue(sent["idleOnly"])
+        self.assertTrue(sent["autoExpand"])
+        self.assertEqual(sent["maxBranchSlots"], 3)
+        self.assertTrue(json.loads(out)["expanded"])
+
+        rc_text, out_text, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "resolve", "--pool", "full", "--branch", "trunk", "--idle-only",
+            "--auto-expand", "--max-branch-slots", "3",
+        ])
+        self.assertEqual(rc_text, launcher_ctl.EXIT_OK)
+        self.assertIn("auto-expanded", out_text)
+
+    def test_resolve_auto_expand_error_mapping_and_bounds(self) -> None:
+        self.srv.route("POST", "/api/projects/resolve", lambda _p, _b: (
+            409, {"error": "已达自动扩容上限", "errorCode": "SLOT_LIMIT_REACHED"},
+        ))
+        rc_limit, out_limit, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "resolve", "--pool", "full", "--branch", "trunk", "--idle-only",
+            "--auto-expand", "--max-branch-slots", "2", "--json",
+        ])
+        self.assertEqual(rc_limit, launcher_ctl.EXIT_BUSY)
+        self.assertEqual(json.loads(out_limit)["errorCode"], "SLOT_LIMIT_REACHED")
+
+        for bad in ("0", "99"):
+            rc_bad, out_bad, _ = _run_ctl([
+                "--data-dir", str(self.data_dir),
+                "resolve", "--pool", "full", "--branch", "trunk",
+                "--auto-expand", "--max-branch-slots", bad, "--json",
+            ])
+            self.assertEqual(rc_bad, launcher_ctl.EXIT_INVALID_PARAMS)
+            self.assertEqual(json.loads(out_bad)["errorCode"], "INVALID_PARAMS")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ import {
 import { loadConfig } from '../src/config';
 import { selectSlotPath } from '../src/storage';
 import { ensureLayout, mutate, poolPaths, readState, type Slot } from '../src/state';
-import type { Pool } from '../src/pool';
+import { unholdSlot, type Pool } from '../src/pool';
 
 function poolFixture() {
   const base = mkdtempSync(path.join(os.tmpdir(), 'fi-slots-admin-'));
@@ -225,6 +225,32 @@ describe('addSlot / removeSlot / retired lifecycle / editSlotVariables', () => {
       // 一旦 s01 目录已落盘，磁盘剩余空间已反映其占用，不再重复计入空槽预留
       mkdirSync(p1, { recursive: true });
       expect(selectSlotPath(paths, state2, 's03', storageCfg, inspect)).toBe(path.join(storage, 's03'));
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('clears slot.copy and linkName on unhold with clearLink when unheld and unleased, allowing removeSlot', async () => {
+    const { base, pool, paths } = poolFixture();
+    try {
+      await addSlot(pool);
+      await mutate(paths, (state) => {
+        state.slots[0].branch = 'trunk';
+        state.slots[0].copy = 'abc12345';
+        state.slots[0].linkName = 'trunk-auto-1';
+        state.slots[0].holds = {
+          'filauncher-task:abc12345': { at: pool.now().toISOString(), path: state.slots[0].path, label: 'task' },
+        };
+      });
+
+      const res = await unholdSlot(pool, 'trunk', 'filauncher-task:abc12345', true, true, 'abc12345', true);
+      expect(res.removed).toBe(true);
+      expect(res.holders).toBe(0);
+
+      const after = readState(paths).slots[0];
+      expect(after.copy).toBeUndefined();
+      expect(after.linkName).toBeUndefined();
+
+      await expect(removeSlot(pool, 's01')).resolves.toContain('已移除空槽');
+      expect(readState(paths).slots).toHaveLength(0);
     } finally { rmSync(base, { recursive: true, force: true }); }
   });
 });

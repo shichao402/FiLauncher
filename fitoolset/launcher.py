@@ -353,20 +353,23 @@ def _run_post_mount_hooks(
             continue
         label = str(profile.get("label") or hook_id)
         ctx.progress(f"正在执行挂载后钩子：{label}")
-        variables = launch_variables(
-            settings,
-            tool_id=hook_id,
-            project=project,
-            pool=pool_cfg,
-            view=view,
-            slot=slot,
-            projectRoot=str(physical),
-            physicalPath=str(physical),
-            branch=str(project.get("branch") or ""),
-        )
-        plan = build_step_plan(settings, profile, variables, {"id": hook_id})
-        run_captured_plan(ctx, plan)
-        summaries.append(label)
+        try:
+            variables = launch_variables(
+                settings,
+                tool_id=hook_id,
+                project=project,
+                pool=pool_cfg,
+                view=view,
+                slot=slot,
+                projectRoot=str(physical),
+                physicalPath=str(physical),
+                branch=str(project.get("branch") or ""),
+            )
+            plan = build_step_plan(settings, profile, variables, {"id": hook_id})
+            run_captured_plan(ctx, plan)
+            summaries.append(label)
+        except Exception as exc:
+            ctx.log(f"[WARN] postMountTools 钩子「{label}」执行失败，已跳过：{exc}")
     return summaries
 
 
@@ -3329,11 +3332,17 @@ def release_project(ctx: ToolContext, settings: dict, project: dict, request: di
 
 def create_copy(ctx: ToolContext, settings: dict, project: dict, revision: int | None = None,
                 approved_slot: str = "", approved_path: str = "") -> dict:
-    mount_branch(ctx, settings, project, approved_slot, approved_path, revision)
+    mounted = mount_branch(ctx, settings, project, approved_slot, approved_path, revision)
     inspection = inspect_project(ctx, settings, project)
     if inspection["state"] != "ready":
         raise ToolError(f"任务副本尚未通过工程核验：{inspection.get('reason', '')}；可结束该任务解除保护", exit_code=20)
-    return {"summary": "任务副本已就绪", "inspection": inspection, "acquired": True}
+    out: dict = {"summary": "任务副本已就绪", "inspection": inspection, "acquired": True}
+    if isinstance(mounted, dict):
+        if isinstance(mounted.get("pool"), dict):
+            out["pool"] = mounted["pool"]
+        if isinstance(mounted.get("vhdxCreated"), dict):
+            out["vhdxCreated"] = mounted["vhdxCreated"]
+    return out
 
 
 def finish_copy(ctx: ToolContext, settings: dict, project: dict, request: dict) -> dict:
@@ -3411,12 +3420,17 @@ def release_card_slot(ctx: ToolContext, settings: dict, project: dict, *, clear_
             res = pool_call(ctx, settings, project, "unhold", opts)
             view = res.get("pool")
     else:
-        if drop_lease:
-            res = pool_call(ctx, settings, project, "release", [])
+        if clear_link and card_copy_id(project):
+            opts = ["--hold-id", session_hold(project), "--confirm-closed", "--release-lease", "--clear-link"]
+            res = pool_call(ctx, settings, project, "unhold", opts)
             view = res.get("pool")
-        if want_clear_link:
-            res = pool_call(ctx, settings, project, "set-link", ["--link-name", ""])
-            view = res.get("pool")
+        else:
+            if drop_lease:
+                res = pool_call(ctx, settings, project, "release", [])
+                view = res.get("pool")
+            if want_clear_link:
+                res = pool_call(ctx, settings, project, "set-link", ["--link-name", ""])
+                view = res.get("pool")
     if view is None:
         view = pool_status(ctx, settings, root)
     return {"summary": f"已归还槽位 {slot.get('id', '')} 至空闲缓存池（物理工作副本保留）", "pool": view}

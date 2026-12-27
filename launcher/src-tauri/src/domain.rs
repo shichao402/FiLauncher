@@ -1924,6 +1924,9 @@ fn active_agent_holds(card: &Value) -> Vec<Value> {
 /// - `mode == "exclusive"`（默认）：活跃 GUI 会话、运行/排队中任务，或池槽位存在非 pin/task 且非 self_holder 的有效保护锁均视为忙；
 /// - `mode == "attach"`（协作附着）：忽略人工 GUI 会话占用与 `filauncher:<card>` 长期会话锁，仅被运行中任务或其他 Agent 的 exclusive 锁阻塞。
 fn is_card_occupied_for(card: &Value, mode: &str, self_holder: Option<&str>) -> bool {
+    if card["copyPending"] == true {
+        return true;
+    }
     if card["activity"]["busy"] == true {
         return true;
     }
@@ -2164,16 +2167,20 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
                 "targetRevision": "uint64? (优先选 SVN revision 最接近的空闲槽位)",
                 "holder": "string? (配合 idleOnly 忽略自身锁)",
                 "mode": "exclusive|attach (default exclusive)", "requireClean": "bool (default false)",
-                "allowUnmounted": "bool?", "autoPrepare": "bool?", "hold": "bool?", "ttl": "string (default 30m, max 8h)",
+                "allowUnmounted": "bool?", "autoPrepare": "bool?",
+                "autoExpand": "bool (default false, 无空闲槽时自动派生新槽/VHDX差分盘)",
+                "maxBranchSlots": "uint32 (default 4, max 16, 同池同分支最大槽位数)",
+                "hold": "bool?", "ttl": "string (default 30m, max 8h)",
                 "ownerPid": "uint32? (可选)", "label": "string?", "all": "bool?"
             }},
             "cliExamples": [
                 format!("launcher-ctl resolve --link {link_hint} --json"),
                 "launcher-ctl resolve --claimable --unclaimed-only --idle-only --json",
                 "launcher-ctl resolve --branch trunk --type full --target-revision 891263 --idle-only --hold --holder agent-ci:run1 --ttl 30m --json",
+                "launcher-ctl resolve --pool full --branch trunk --target-revision 891806 --idle-only --auto-expand --max-branch-slots 4 --hold --holder agent-ci:run1 --ttl 30m --json",
                 format!("launcher-ctl resolve --link {link_hint} --print-physical-path")
             ],
-            "errorCodes": ["NO_MATCHING_WORKSPACE", "WORKSPACE_BUSY", "SEAT_OCCUPIED", "WORKSPACE_UNMOUNTED", "WORKSPACE_DIRTY", "INVALID_PARAMS"]
+            "errorCodes": ["NO_MATCHING_WORKSPACE", "WORKSPACE_BUSY", "SLOT_LIMIT_REACHED", "EXPAND_FAILED", "SEAT_OCCUPIED", "WORKSPACE_UNMOUNTED", "WORKSPACE_DIRTY", "INVALID_PARAMS"]
         })),
         "inspect" => Some(json!({
             "ok": true, "kind": "engine", "id": "inspect", "label": "刷新工程状态",
@@ -2473,6 +2480,9 @@ fn build_candidate_summary(card: &Value) -> Value {
     })
 }
 
+const DEFAULT_AUTO_EXPAND_MAX_BRANCH_SLOTS: u32 = 4;
+const MAX_AUTO_EXPAND_BRANCH_SLOTS: u32 = 16;
+
 struct ResolveQuery {
     id: Option<String>,
     link_name: Option<String>,
@@ -2490,6 +2500,8 @@ struct ResolveQuery {
     require_clean: bool,
     allow_unmounted: bool,
     auto_prepare: bool,
+    auto_expand: bool,
+    max_branch_slots: u32,
     hold: bool,
     all: bool,
     target_revision: Option<u64>,
@@ -2580,7 +2592,13 @@ fn parse_resolve_query(body: &Value) -> Result<ResolveQuery, String> {
         }
     };
     let mode = parse_agent_mode(body.get("mode"))?;
-    Ok(ResolveQuery {
+    let auto_expand = opt_bool(body, "autoExpand")?;
+    let max_branch_slots = match opt_u64(body, "maxBranchSlots")? {
+        None => DEFAULT_AUTO_EXPAND_MAX_BRANCH_SLOTS,
+        Some(n) if n >= 1 && n <= MAX_AUTO_EXPAND_BRANCH_SLOTS as u64 => n as u32,
+        Some(_) => return Err(format!("[INVALID_PARAMS] maxBranchSlots 须为 1..={MAX_AUTO_EXPAND_BRANCH_SLOTS} 之间的整数")),
+    };
+    let query = ResolveQuery {
         id: opt_trimmed_str(body, "id")?,
         link_name: opt_trimmed_str(body, "linkName")?,
         branch: opt_trimmed_str(body, "branch")?,
@@ -2597,10 +2615,175 @@ fn parse_resolve_query(body: &Value) -> Result<ResolveQuery, String> {
         require_clean: opt_bool(body, "requireClean")?,
         allow_unmounted: opt_bool(body, "allowUnmounted")?,
         auto_prepare: opt_bool(body, "autoPrepare")?,
+        auto_expand,
+        max_branch_slots,
         hold: opt_bool(body, "hold")?,
         all: opt_bool(body, "all")?,
         target_revision: opt_u64(body, "targetRevision")?,
-    })
+    };
+    if query.auto_expand {
+        if query.all {
+            return Err("[INVALID_PARAMS] autoExpand 不能与 all 同时使用".into());
+        }
+        if query.id.is_some() || query.link_name.is_some() {
+            return Err("[INVALID_PARAMS] autoExpand 不能与指定 id/linkName 同时使用".into());
+        }
+        if query.origin.as_deref() == Some("direct") {
+            return Err("[INVALID_PARAMS] 直连目录不支持 autoExpand".into());
+        }
+        if query.claimable || query.unclaimed_only {
+            return Err("[INVALID_PARAMS] 可认领开发席位不支持 autoExpand，请手动管理".into());
+        }
+        let Some(ref branch) = query.branch else {
+            return Err("[INVALID_PARAMS] autoExpand 必须指定 branch".into());
+        };
+        if !valid_branch(branch) {
+            return Err("[INVALID_PARAMS] 分支名称不合法".into());
+        }
+        if query.pool_id.is_none() && query.workcopy_type.is_none() {
+            return Err("[INVALID_PARAMS] autoExpand 必须指定 poolId 或可唯一确定工程池的 workcopyType".into());
+        }
+    }
+    Ok(query)
+}
+
+fn resolve_pool_for_auto_expand(m: &Model, query: &ResolveQuery) -> Result<(String, String), String> {
+    let pools = m.settings["pools"].as_array().into_iter().flatten();
+    if let Some(ref pid) = query.pool_id {
+        for p in pools {
+            if p["id"].as_str() == Some(pid.as_str()) {
+                let root = normalize_root(p["root"].as_str().unwrap_or(""));
+                if root.is_empty() {
+                    return Err(format!("[NO_MATCHING_WORKSPACE] 工程池「{pid}」缺少路径配置"));
+                }
+                return Ok((pid.clone(), root));
+            }
+        }
+        return Err(format!("[NO_MATCHING_WORKSPACE] 未找到工程池：{pid}"));
+    }
+    let Some(ref wct) = query.workcopy_type else {
+        return Err("[INVALID_PARAMS] autoExpand 必须指定 poolId 或可唯一确定工程池的 workcopyType".into());
+    };
+    let wct_lower = wct.to_ascii_lowercase();
+    let mut hits: Vec<(String, String)> = Vec::new();
+    for p in pools {
+        let Some(pid) = p["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue; };
+        let root = normalize_root(p["root"].as_str().unwrap_or(""));
+        if root.is_empty() { continue; }
+        let p_key = root_key(&root);
+        let id_match = pid.eq_ignore_ascii_case(&wct_lower);
+        let tag_match = {
+            let tags = pool_toml_tags(&root);
+            let inferred = infer_workcopy_type(&json!({"poolId": pid, "poolRoot": &root}), &tags);
+            inferred.eq_ignore_ascii_case(&wct_lower)
+                || tags.iter().any(|t| t.eq_ignore_ascii_case(&wct_lower))
+        };
+        let card_match = m.projects.iter().any(|c| {
+            is_pooled(c)
+                && root_key(c["poolRoot"].as_str().unwrap_or("")) == p_key
+                && c["workcopyType"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(&wct_lower))
+        });
+        if (id_match || tag_match || card_match) && !hits.iter().any(|(_, r)| root_key(r) == p_key) {
+            hits.push((pid.to_owned(), root));
+        }
+    }
+    match hits.len() {
+        0 => Err(format!("[NO_MATCHING_WORKSPACE] 未找到匹配 workcopyType=「{wct}」的工程池")),
+        1 => Ok(hits.remove(0)),
+        _ => Err("[INVALID_PARAMS] autoExpand 无法唯一确定目标工程池，请显式指定 poolId".into()),
+    }
+}
+
+fn count_branch_slots_in_pool(m: &Model, pool_root: &str, branch: &str) -> usize {
+    let p_key = root_key(pool_root);
+    m.projects.iter().filter(|p| {
+        is_pooled(p)
+            && root_key(p["poolRoot"].as_str().unwrap_or("")) == p_key
+            && p["branch"].as_str() == Some(branch)
+    }).count()
+}
+
+fn auto_expand_branch_slug(branch: &str) -> String {
+    let mut out = String::with_capacity(branch.len());
+    let mut prev_dash = false;
+    for ch in branch.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '.' || c == '_' || c == '-');
+    let slug = if trimmed.is_empty() { "slot" } else { trimmed };
+    slug.chars().take(40).collect::<String>().trim_end_matches(|c| c == '.' || c == '_' || c == '-').to_owned()
+}
+
+fn next_auto_expand_link_name(m: &Model, pool_root: &str, branch: &str) -> String {
+    let p_key = root_key(pool_root);
+    let raw_slug = auto_expand_branch_slug(branch);
+    let slug = if raw_slug.is_empty() { "slot".to_owned() } else { raw_slug };
+    for n in 1..=999u32 {
+        let candidate = format!("{slug}-auto-{n}");
+        let cand_key = branch_dir_name(&candidate).to_lowercase();
+        let card_clash = m.projects.iter().any(|p| {
+            is_pooled(p)
+                && root_key(p["poolRoot"].as_str().unwrap_or("")) == p_key
+                && link_name_key(p) == cand_key
+        });
+        let slot_clash = m.pool_views.get(&p_key)
+            .and_then(|res| res.as_ref().ok())
+            .is_some_and(|slots| slots.iter().any(|s| {
+                !s.link_name.is_empty() && branch_dir_name(&s.link_name).to_lowercase() == cand_key
+            }));
+        if !card_clash && !slot_clash {
+            return candidate;
+        }
+    }
+    format!("{slug}-auto-{}", &new_copy_id()[..6])
+}
+
+fn build_auto_expand_card(
+    m: &Model,
+    pool_id: &str,
+    pool_root: &str,
+    branch: &str,
+    query: &ResolveQuery,
+) -> Result<Value, String> {
+    let existing = count_branch_slots_in_pool(m, pool_root, branch);
+    if existing >= query.max_branch_slots as usize {
+        return Err(format!(
+            "[SLOT_LIMIT_REACHED] 分支「{branch}」在工程池「{pool_id}」中已有 {existing} 个槽位，已达自动扩容上限（maxBranchSlots={}）",
+            query.max_branch_slots
+        ));
+    }
+    let link_name = next_auto_expand_link_name(m, pool_root, branch);
+    let copy_id = new_copy_id();
+    let id = new_card_id();
+    Ok(json!({
+        "id": id,
+        "origin": "pool",
+        "poolId": pool_id,
+        "poolRoot": pool_root,
+        "branch": branch,
+        "copyId": copy_id,
+        "linkName": link_name,
+        "name": link_name,
+        "customName": true,
+        "pinnedSlot": false,
+        "claimable": false,
+        "claim": Value::Null,
+        "copyPending": true,
+        "source": "api",
+        "createdAt": now(),
+        "note": "自动扩容槽位",
+        "meta": {},
+        "tags": query.tags,
+        "buttons": json!(buttons_for_settings(&m.settings)),
+        "pinned": false,
+        "issue": null
+    }))
 }
 
 fn resolve_matches_card(query: &ResolveQuery, card: &Value) -> bool {
@@ -3943,9 +4126,75 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
         if query.hold && !query.all {
             let _ = parse_agent_hold_params(&body)?;
         }
-        let mut matched = {
+        let mut expanded = false;
+        let resolved_res = {
             let m = state.model.lock().map_err(|_| "状态锁异常")?;
-            resolve_candidates_in_model(&m, &query, true)?
+            resolve_candidates_in_model(&m, &query, true)
+        };
+        let mut matched = match resolved_res {
+            Ok(list) => list,
+            Err(err) if query.auto_expand && (err.starts_with("[WORKSPACE_BUSY]") || err.starts_with("[NO_MATCHING_WORKSPACE]")) => {
+                let branch = query.branch.clone().ok_or("[INVALID_PARAMS] autoExpand 必须指定 branch")?;
+                let (settings_snap, card, pool_id, pool_root_str, new_card_id) = {
+                    let mut m = state.model.lock().map_err(|_| "状态锁异常")?;
+                    m.ensure_work_allowed()?;
+                    let (pid, proot) = resolve_pool_for_auto_expand(&m, &query)?;
+                    let c = build_auto_expand_card(&m, &pid, &proot, &branch, &query)?;
+                    let cid = c["id"].as_str().unwrap_or("").to_owned();
+                    add_project(&mut m, c.clone())?;
+                    persist(state, &m)?;
+                    (m.settings.clone(), c, pid, proot, cid)
+                };
+                let req = json!({
+                    "action": "copy-create",
+                    "settings": settings_snap,
+                    "project": card,
+                    "revision": query.target_revision,
+                    "auditSource": "auto-expand",
+                });
+                let started_ms = now_ms();
+                let res = match crate::tasks::run_sync_action(state, req, 1800) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Ok(mut m) = state.model.lock() {
+                            m.projects.retain(|p| p["id"] != new_card_id);
+                            let _ = persist(state, &m);
+                        }
+                        return Err(with_error_code("EXPAND_FAILED", e));
+                    }
+                };
+                let dur_ms = now_ms().saturating_sub(started_ms);
+                if let Some(vc) = res.get("vhdxCreated").filter(|v| v.is_object()) {
+                    crate::logs::record_vhdx_event(state, json!({
+                        "source": "auto-expand",
+                        "action": "vhdx-create-child",
+                        "parentAction": "auto-expand",
+                        "poolId": pool_id,
+                        "poolRoot": pool_root_str,
+                        "slot": vc["slot"].as_str().unwrap_or(""),
+                        "baseKey": vc["baseKey"].as_str().unwrap_or(""),
+                        "child": vc["child"].as_str().unwrap_or(""),
+                        "vhdxPath": vc["vhdxPath"].as_str().unwrap_or(""),
+                        "sizeAfterGB": vc.get("sizeAfterGB").cloned().unwrap_or(Value::Null),
+                        "createMethod": vc.get("createMethod").cloned().unwrap_or(Value::Null),
+                        "degraded": vc.get("degraded").cloned().unwrap_or(Value::Null),
+                        "durationMs": vc["elapsedMs"].as_f64().map(|f| f as u64).unwrap_or(dur_ms),
+                        "ok": true,
+                        "summary": res["summary"].as_str().unwrap_or("自动扩容创建 VHDX 子盘完成"),
+                    }));
+                }
+                let mut m = state.model.lock().map_err(|_| "状态锁异常")?;
+                if let Some(p) = m.projects.iter_mut().find(|p| p["id"] == new_card_id) {
+                    p["copyPending"] = json!(false);
+                }
+                persist(state, &m)?;
+                apply_inline_pool_snapshot(&mut m, &pool_root_str, &res);
+                let raw_card = m.projects.iter().find(|p| p["id"] == new_card_id)
+                    .ok_or("[PROJECT_NOT_FOUND] 自动扩容卡片丢失")?;
+                expanded = true;
+                vec![full_hydrated_card_with(&m, raw_card, true)]
+            }
+            Err(err) => return Err(err),
         };
         if query.all {
             let m = state.model.lock().map_err(|_| "状态锁异常")?;
@@ -3954,6 +4203,7 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
             let candidates: Vec<Value> = matched.iter().map(build_candidate_summary).collect();
             return Ok(json!({
                 "ok": true,
+                "expanded": expanded,
                 "project": best,
                 "workspace": workspace,
                 "hold": Value::Null,
@@ -4012,6 +4262,7 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
         let candidates: Vec<Value> = matched.iter().map(build_candidate_summary).collect();
         return Ok(json!({
             "ok": true,
+            "expanded": expanded,
             "project": best,
             "workspace": workspace,
             "hold": hold_result,
@@ -5967,5 +6218,79 @@ A       F:\\slots\\s03\\AppCore\\Bar.h\n";
         assert_eq!(build_agent_describe(&m, "vhdx", None).unwrap()["id"], json!("vhdx"));
         drop(m);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test] fn auto_expand_validation_naming_limit_and_copy_pending_busy() {
+        // 1) 参数校验
+        let ok_q = parse_resolve_query(&json!({
+            "poolId": "full", "branch": "trunk", "idleOnly": true, "autoExpand": true
+        })).unwrap();
+        assert!(ok_q.auto_expand);
+        assert_eq!(ok_q.max_branch_slots, 4);
+
+        let ok_bound = parse_resolve_query(&json!({
+            "poolId": "full", "branch": "trunk", "autoExpand": true, "maxBranchSlots": 16
+        })).unwrap();
+        assert_eq!(ok_bound.max_branch_slots, 16);
+
+        for bad_body in [
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "maxBranchSlots": 0}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "maxBranchSlots": 17}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "all": true}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "id": "c1"}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "linkName": "trunk-verify"}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "origin": "direct"}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "claimable": true}),
+            json!({"poolId": "full", "branch": "trunk", "autoExpand": true, "unclaimedOnly": true}),
+            json!({"poolId": "full", "autoExpand": true}),
+            json!({"branch": "trunk", "autoExpand": true}),
+        ] {
+            let err = parse_resolve_query(&bad_body).err().unwrap_or_default();
+            assert!(err.starts_with("[INVALID_PARAMS]"), "expected INVALID_PARAMS for {bad_body}, got {err}");
+        }
+
+        // 2) 工程池解析、唯一入口命名、上限检查与 copyPending 互斥
+        let mut m = model(settings(json!([
+            {"id": "full", "label": "全量池", "root": "D:/PoolFull"},
+            {"id": "lite", "label": "精简池", "root": "D:/PoolLite"}
+        ])));
+        m.projects = vec![
+            json!({
+                "id": "c1", "origin": "pool", "poolId": "full", "poolRoot": "D:/PoolFull",
+                "branch": "trunk", "linkName": "trunk-auto-1", "name": "trunk-auto-1",
+                "workcopyType": "full", "copyPending": true
+            }),
+            json!({
+                "id": "c2", "origin": "pool", "poolId": "full", "poolRoot": "D:/PoolFull",
+                "branch": "features/a", "linkName": "features-a-auto-1", "name": "features-a-auto-1",
+                "workcopyType": "full"
+            }),
+        ];
+        // copyPending 视作 busy
+        assert!(is_card_occupied_for(&m.projects[0], "exclusive", None));
+        assert!(is_card_occupied_for(&m.projects[0], "attach", None));
+
+        let q_by_type = parse_resolve_query(&json!({"workcopyType": "full", "branch": "trunk", "autoExpand": true, "maxBranchSlots": 2})).unwrap();
+        assert_eq!(resolve_pool_for_auto_expand(&m, &q_by_type).unwrap(), ("full".into(), "D:/PoolFull".into()));
+
+        // pool_views 中也已占 trunk-auto-2 时，应跳过并生成 trunk-auto-3
+        let slots_json = json!({"slots": [{
+            "id": "s02", "branch": "trunk", "phase": "ready", "path": "D:/Slots/s02",
+            "linkName": "trunk-auto-2", "holds": []
+        }]});
+        m.pool_views.insert(root_key("D:/PoolFull"), Ok(crate::occupancy::parse_slots_value(&slots_json).unwrap()));
+        assert_eq!(next_auto_expand_link_name(&m, "D:/PoolFull", "trunk"), "trunk-auto-3");
+        assert_eq!(next_auto_expand_link_name(&m, "D:/PoolFull", "features/a"), "features-a-auto-2");
+
+        let card = build_auto_expand_card(&m, "full", "D:/PoolFull", "trunk", &q_by_type).unwrap();
+        assert_eq!(card["linkName"], json!("trunk-auto-3"));
+        assert_eq!(card["pinnedSlot"], json!(false));
+        assert_eq!(card["claimable"], json!(false));
+        assert_eq!(card["copyPending"], json!(true));
+        m.projects.push(card);
+
+        // 达到 maxBranchSlots=2 后拒绝扩容
+        let limit_err = build_auto_expand_card(&m, "full", "D:/PoolFull", "trunk", &q_by_type).unwrap_err();
+        assert!(limit_err.starts_with("[SLOT_LIMIT_REACHED]"), "{limit_err}");
     }
 }

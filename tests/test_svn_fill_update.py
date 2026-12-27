@@ -120,6 +120,29 @@ class PoolHooksTests(unittest.TestCase):
             self.assertEqual(fake_run.call_count, 2)
             self.assertTrue(any("unknown-hook" in line for line in ctx.log_lines))
 
+    def test_post_mount_hooks_warn_and_continue_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_dir = Path(tmp) / "pool"
+            physical = Path(tmp) / "slots" / "s01"
+            pool_dir.mkdir()
+            physical.mkdir(parents=True)
+            pool_cfg = {"id": "pool-a", "root": str(pool_dir), "postMountTools": ["hook-a", "hook-b"]}
+            settings = {
+                "runtime": {"python": sys.executable, "node": "node", "toolsetRoot": str(ROOT)},
+                "pools": [pool_cfg],
+                "apps": [
+                    {"id": "hook-a", "label": "Hook A", "kind": "tool", "command": "{python} a.py", "params": "", "cwd": "{projectRoot}", "runMode": "captured"},
+                    {"id": "hook-b", "label": "Hook B", "kind": "tool", "command": "{python} b.py", "params": "", "cwd": "{projectRoot}", "runMode": "captured"},
+                ],
+            }
+            project = {"id": "p1", "poolRoot": str(pool_dir), "branch": "trunk"}
+            ctx = ToolContext(project_root=pool_dir)
+            with patch("fitoolset.launcher.run_captured_plan", side_effect=[ToolError("boom"), 0]) as fake_run:
+                ran = launcher._run_post_mount_hooks(ctx, settings, project, pool_cfg, None, None, physical)
+            self.assertEqual(ran, ["Hook B"])
+            self.assertEqual(fake_run.call_count, 2)
+            self.assertTrue(any("[WARN]" in line and "Hook A" in line and "boom" in line for line in ctx.log_lines))
+
 
 if __name__ == "__main__":
     unittest.main()

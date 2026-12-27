@@ -54,11 +54,13 @@ ERROR_CODE_TO_EXIT: dict[str, int] = {
     "TOOL_NOT_FOUND": EXIT_NO_MATCHING,
     "REMOTE_NOT_FOUND": EXIT_NO_MATCHING,
     "WORKSPACE_BUSY": EXIT_BUSY,
+    "SLOT_LIMIT_REACHED": EXIT_BUSY,
     "SEAT_OCCUPIED": EXIT_BUSY,
     "INSPECTION_BUSY": EXIT_BUSY,
     "WORKSPACE_UNMOUNTED": EXIT_UNMOUNTED,
     "WORKSPACE_DIRTY": EXIT_DIRTY,
     "TOOL_FAILED": EXIT_TOOL_FAILED,
+    "EXPAND_FAILED": EXIT_TOOL_FAILED,
     "WAIT_TIMEOUT": EXIT_WAIT_TIMEOUT,
     "TOOL_NOT_ALLOWED": EXIT_REQUEST_REJECTED,
     "TOOL_NOT_EXPOSED": EXIT_REQUEST_REJECTED,
@@ -981,6 +983,16 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
         payload["allowUnmounted"] = True
     if args.prepare:
         payload["autoPrepare"] = True
+    if args.max_branch_slots is not None:
+        if not (1 <= args.max_branch_slots <= 16):
+            raise CtlError(
+                "--max-branch-slots 须为 1..16 之间的整数",
+                error_code="INVALID_PARAMS",
+                exit_code=EXIT_INVALID_PARAMS,
+            )
+        payload["maxBranchSlots"] = args.max_branch_slots
+    if args.auto_expand:
+        payload["autoExpand"] = True
     if args.hold:
         payload["hold"] = True
         payload["holder"] = args.holder.strip()
@@ -1003,7 +1015,7 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
         payload["targetRevision"] = args.target_revision
 
     http_timeout = args.timeout if args.timeout is not None else (
-        DEFAULT_PREPARE_TIMEOUT if args.prepare else DEFAULT_HTTP_TIMEOUT
+        DEFAULT_PREPARE_TIMEOUT if (args.prepare or args.auto_expand) else DEFAULT_HTTP_TIMEOUT
     )
     data = client.request("POST", "/api/projects/resolve", payload, timeout=http_timeout)
     ws = data.get("workspace") if isinstance(data, dict) and isinstance(data.get("workspace"), dict) else {}
@@ -1050,7 +1062,10 @@ def _cmd_resolve(client: LauncherClient, args: argparse.Namespace) -> int:
         print(_format_table(["PROJECT_ID", "NAME", "BRANCH", "REVISION", "LINK", "TYPE", "STATE", "OCCUPIED"], rows))
     else:
         hold_info = data.get("hold") if isinstance(data, dict) and isinstance(data.get("hold"), dict) else None
-        print(_format_workspace_human(ws, hold=hold_info))
+        text = _format_workspace_human(ws, hold=hold_info)
+        if isinstance(data, dict) and data.get("expanded") is True:
+            text += "\nexpanded:               true (auto-expanded)"
+        print(text)
     return EXIT_OK
 
 
@@ -1399,16 +1414,28 @@ def _cmd_exec(client: LauncherClient, args: argparse.Namespace) -> int:
         resolve_payload["workcopyType"] = args.workcopy_type.strip()
     if args.tags:
         resolve_payload["tags"] = [t.strip() for t in args.tags if t.strip()]
+    if args.pool:
+        resolve_payload["poolId"] = args.pool.strip()
     if args.idle_only:
         resolve_payload["idleOnly"] = True
     if args.require_clean:
         resolve_payload["requireClean"] = True
     if args.prepare:
         resolve_payload["autoPrepare"] = True
+    if args.max_branch_slots is not None:
+        if not (1 <= args.max_branch_slots <= 16):
+            raise CtlError(
+                "--max-branch-slots 须为 1..16 之间的整数",
+                error_code="INVALID_PARAMS",
+                exit_code=EXIT_INVALID_PARAMS,
+            )
+        resolve_payload["maxBranchSlots"] = args.max_branch_slots
+    if args.auto_expand:
+        resolve_payload["autoExpand"] = True
     if args.label:
         resolve_payload["label"] = args.label
 
-    http_timeout = DEFAULT_PREPARE_TIMEOUT if args.prepare else DEFAULT_HTTP_TIMEOUT
+    http_timeout = DEFAULT_PREPARE_TIMEOUT if (args.prepare or args.auto_expand) else DEFAULT_HTTP_TIMEOUT
     resolved = client.request("POST", "/api/projects/resolve", resolve_payload, timeout=http_timeout)
     ws = resolved.get("workspace") if isinstance(resolved, dict) and isinstance(resolved.get("workspace"), dict) else {}
     hold_info = resolved.get("hold") if isinstance(resolved, dict) and isinstance(resolved.get("hold"), dict) else {}
@@ -2098,6 +2125,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_resolve.add_argument("--mode", choices=("exclusive", "attach"), default="exclusive", help="占用模式：exclusive（默认）或 attach（协作附着）")
     p_resolve.add_argument("--allow-unmounted", action="store_true", help="允许返回未挂槽工程")
     p_resolve.add_argument("--prepare", action="store_true", help="未挂槽时同步自动挂槽（autoPrepare=true）")
+    p_resolve.add_argument("--auto-expand", dest="auto_expand", action="store_true", help="无空闲槽时自动扩容派生新槽位/VHDX差分盘")
+    p_resolve.add_argument("--max-branch-slots", dest="max_branch_slots", type=int, default=None, help="同池同分支自动扩容槽位上限（默认 4，范围 1..16）")
     p_resolve.add_argument("--hold", action="store_true", help="解析后立即加 Agent 保护（需配合 --holder）")
     p_resolve.add_argument("--holder", default="", help="Agent 保护持有者标识（配合 --idle-only 可忽略自身锁）")
     p_resolve.add_argument("--ttl", default="30m", help="保护租约时长（默认 30m，支持 1m..8h）")
@@ -2163,9 +2192,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--branch", default="", help="目标分支名")
     p_exec.add_argument("--type", dest="workcopy_type", default="", help="工作副本类型（tiny / full）")
     p_exec.add_argument("--tag", dest="tags", action="append", default=[], help="标签筛选（可重复）")
+    p_exec.add_argument("--pool", default="", help="工程池 ID")
     p_exec.add_argument("--idle-only", action="store_true", help="仅匹配当前空闲无占用的工程")
     p_exec.add_argument("--require-clean", action="store_true", help="要求工作副本 clean")
     p_exec.add_argument("--prepare", action="store_true", help="未挂槽时同步自动挂槽")
+    p_exec.add_argument("--auto-expand", dest="auto_expand", action="store_true", help="无空闲槽时自动扩容派生新槽位/VHDX差分盘")
+    p_exec.add_argument("--max-branch-slots", dest="max_branch_slots", type=int, default=None, help="同池同分支自动扩容槽位上限（默认 4，范围 1..16）")
     p_exec.add_argument("--mode", choices=("exclusive", "attach"), default="exclusive", help="保护模式")
     p_exec.add_argument("--ttl", default="30m", help="租约时长（默认 30m）")
     p_exec.add_argument("--holder", default="", help="持有者标识（默认 exec-<pid>）")

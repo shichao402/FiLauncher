@@ -976,6 +976,9 @@ export async function unholdSlot(pool: Pool, branch: string, holdId: string, con
       slot.linkName = undefined;
     }
     const holders = Object.keys(holds).length;
+    if (clearLink && holders === 0 && !leaseActive(slot.lease, now) && slot.copy) {
+      slot.copy = undefined;
+    }
     const parts = [removed ? `已解除 ${label}（${slot.id}）的保护 ${holdId}` : `${label}（${slot.id}）上没有 ${holdId} 的保护`];
     if (releaseLease) parts.push(leaseReleased ? "已释放租约" : "没有有效租约");
     parts.push(holders ? `仍有 ${holders} 个持有者（${holdNames(slot)}），继续受保护` : "槽位已不受保护");

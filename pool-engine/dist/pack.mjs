@@ -4474,6 +4474,9 @@ async function unholdSlot(pool, branch2, holdId, confirmClosed, releaseLease, co
       slot.linkName = void 0;
     }
     const holders = Object.keys(holds).length;
+    if (clearLink && holders === 0 && !leaseActive(slot.lease, now) && slot.copy) {
+      slot.copy = void 0;
+    }
     const parts = [removed ? `\u5DF2\u89E3\u9664 ${label}\uFF08${slot.id}\uFF09\u7684\u4FDD\u62A4 ${holdId}` : `${label}\uFF08${slot.id}\uFF09\u4E0A\u6CA1\u6709 ${holdId} \u7684\u4FDD\u62A4`];
     if (releaseLease) parts.push(leaseReleased ? "\u5DF2\u91CA\u653E\u79DF\u7EA6" : "\u6CA1\u6709\u6709\u6548\u79DF\u7EA6");
     parts.push(holders ? `\u4ECD\u6709 ${holders} \u4E2A\u6301\u6709\u8005\uFF08${holdNames(slot)}\uFF09\uFF0C\u7EE7\u7EED\u53D7\u4FDD\u62A4` : "\u69FD\u4F4D\u5DF2\u4E0D\u53D7\u4FDD\u62A4");
