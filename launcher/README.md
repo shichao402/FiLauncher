@@ -45,6 +45,15 @@ npm run desktop:build
 
 构建产物位于 `src-tauri/target/release/bundle/nsis/`。安装包按当前用户安装，携带工具源码和工作副本池引擎，不从池槽位运行。缺失的运行依赖由 Launcher 检查和安装，见下节。
 
+本机并排部署（正式档 / 开发档）使用：
+
+```powershell
+node scripts/install-flavor.mjs stable   # 可选：--no-relaunch / --background / --launch-only
+node scripts/install-flavor.mjs dev
+```
+
+脚本会停止目标目录旧进程、打 NSIS 安装包静默覆盖安装，并默认通过桌面 Explorer COM（`IShellWindows`）脱离调用方进程树重新拉起新版并验收 `/api/health`，避免终端或 Agent 命令退出时新进程被连带回收。
+
 ### 运行依赖
 
 启动时、保存设置后和每次执行工具前自动检查。查找顺序为设置中指定的路径、内置安装、系统 PATH，每个候选都实际运行一次来判断版本。缺失时任务在启动 Python 和建立工程保护之前停止。
