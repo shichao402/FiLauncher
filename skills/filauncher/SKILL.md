@@ -119,6 +119,8 @@ python "{{TOOLSET_PY}}" launcher-ctl unhold --link <linkName> --holder <holder> 
 python "{{TOOLSET_PY}}" launcher-ctl exec --link <linkName> -- <cmd> [args...]
 ```
 
+> **工作区生命周期自描述（`workspace.lifecycle`）**：`resolve` 与 `hold` 的返回值会附带通用的 `workspace.lifecycle`（含 `slotMode`、`cachePolicy`、`stateSummary`、`beforeUse`、`afterUse`、`unholdHint` 与 `poolNotes`）。使用任何池化工作区时请直接遵循该字段的指引（如用完必 `unhold`、默认保留缓存勿随意 `vhdx reset`、及时拷出需留存的产物）。
+
 ## 纯只读调查 vs 改代码任务
 
 - **纯只读调查 / 代码分析**：**不要认领和占用可认领席位**，优先通过 `launcher-ctl resolve --branch <branch> --idle-only --json` 找对应分支的空闲卡片只读查阅。

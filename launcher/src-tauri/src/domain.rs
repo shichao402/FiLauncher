@@ -1706,6 +1706,207 @@ pub(crate) fn pool_toml_limits(root: &str) -> PoolAutoExpandLimits {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolLifecycleConfig {
+    pub cache_policy: String,
+    pub before_use: Vec<String>,
+    pub after_use: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl Default for PoolLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            cache_policy: "preserve".to_owned(),
+            before_use: Vec::new(),
+            after_use: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+fn toml_string_list(val: Option<&toml::Value>) -> Vec<String> {
+    match val {
+        Some(toml::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_owned()] }
+        }
+        Some(toml::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 读取 `<root>/pool.toml` 中可选的 `[lifecycle]` 配置，允许工程池按自身规范补充/覆盖生命周期说明。
+pub fn read_pool_lifecycle_config(pool_root: &str) -> PoolLifecycleConfig {
+    let mut out = PoolLifecycleConfig::default();
+    if pool_root.trim().is_empty() {
+        return out;
+    }
+    let Ok(text) = fs::read_to_string(Path::new(pool_root).join("pool.toml")) else {
+        return out;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(doc) = text.parse::<toml::Value>() else {
+        return out;
+    };
+    if let Some(lc) = doc.get("lifecycle").and_then(toml::Value::as_table) {
+        if let Some(raw_policy) = lc.get("cachePolicy").and_then(toml::Value::as_str) {
+            let norm = raw_policy.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "preserve" | "reset-on-release") {
+                out.cache_policy = norm;
+            }
+        }
+        out.before_use = toml_string_list(lc.get("beforeUse"));
+        out.after_use = toml_string_list(lc.get("afterUse"));
+        out.notes = toml_string_list(lc.get("notes"));
+    }
+    out
+}
+
+/// 生成纯通用的工作区生命周期自描述（当前状态 + 使用前注意事项 + 用后收尾/缓存策略）。
+fn build_workspace_lifecycle(card: &Value, active_hold_id: Option<&str>) -> Value {
+    let pooled = is_pooled(card);
+    let pinned = is_pinned_slot(card);
+    let slot_mode = if !pooled {
+        "direct"
+    } else if pinned {
+        "pinned-pool"
+    } else {
+        "shared-pool"
+    };
+    let pool_cfg = if pooled {
+        read_pool_lifecycle_config(card["poolRoot"].as_str().unwrap_or(""))
+    } else {
+        PoolLifecycleConfig::default()
+    };
+    let cache_policy = if !pooled {
+        "user-managed"
+    } else {
+        pool_cfg.cache_policy.as_str()
+    };
+    let state = card["inspection"]["state"].as_str().unwrap_or("unchecked");
+    let branch = card["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| card["inspection"]["branch"].as_str())
+        .unwrap_or("");
+    let revision = card["inspection"].get("revision").and_then(Value::as_u64);
+    let dirty = card["inspection"].get("dirty").and_then(Value::as_bool);
+    let slot_id = card["inspection"]["slotId"].as_str().unwrap_or("");
+    let link_name = card_workspace_link_name(card);
+    let project_id = card["id"].as_str().unwrap_or("");
+    let is_vhdx = card["inspection"].get("vhdx").is_some_and(Value::is_object);
+    let agent_holds = active_agent_holds(card);
+
+    let effective_hold_id = active_hold_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| agent_holds.first().and_then(|v| v["holdId"].as_str()));
+
+    let unhold_hint = effective_hold_id.map(|hid| {
+        let holder = hid.strip_prefix("filauncher-agent:").unwrap_or(hid);
+        if !link_name.is_empty() {
+            format!("launcher-ctl unhold --link {link_name} --holder {holder}")
+        } else {
+            format!("launcher-ctl unhold --id {project_id} --holder {holder}")
+        }
+    });
+
+    let mode_label = match slot_mode {
+        "direct" => "直连目录".to_owned(),
+        "pinned-pool" => {
+            if slot_id.is_empty() { "固定独占槽位".to_owned() } else { format!("固定独占槽位 {slot_id}") }
+        }
+        _ => {
+            if slot_id.is_empty() { "共享池槽位".to_owned() } else { format!("共享池槽位 {slot_id}") }
+        }
+    };
+    let mut details: Vec<String> = Vec::new();
+    if is_vhdx {
+        details.push("VHDX 差分盘".to_owned());
+    }
+    if !branch.is_empty() {
+        details.push(format!("分支 {branch}"));
+    }
+    if let Some(rev) = revision {
+        details.push(format!("r{rev}"));
+    }
+    match dirty {
+        Some(true) => details.push("dirty".to_owned()),
+        Some(false) => details.push("clean".to_owned()),
+        None => {}
+    }
+    if effective_hold_id.is_some() {
+        details.push("已加 Agent 锁".to_owned());
+    }
+    let state_summary = if details.is_empty() {
+        mode_label
+    } else {
+        format!("{mode_label}（{}）", details.join(" · "))
+    };
+
+    let mut before_use: Vec<String> = Vec::new();
+    if state == "unmounted" {
+        before_use.push("当前工程尚未挂槽（unmounted），执行前请先 prepare 挂槽。".to_owned());
+    }
+    if dirty == Some(true) {
+        before_use.push("当前工作副本存在未提交改动（dirty=true），请先核实改动归属，切勿盲目覆盖或清理。".to_owned());
+    }
+    if slot_mode == "shared-pool" {
+        before_use.push("这是共享复用槽位，可能保留了前序任务的构建/工具缓存或版本偏移；执行前请按需同步版本或清理工作区，并优先查看 workspace.tools 中已配置的工具。".to_owned());
+    }
+    before_use.extend(pool_cfg.before_use);
+
+    let mut after_use: Vec<String> = Vec::new();
+    if effective_hold_id.is_some() {
+        if let Some(ref hint) = unhold_hint {
+            after_use.push(format!("任务结束后（无论成败）必须释放 Agent 保护锁：{hint}"));
+        } else {
+            after_use.push("任务结束后（无论成败）必须使用同一 holder 调用 unhold 释放 Agent 保护锁。".to_owned());
+        }
+    }
+    if pooled {
+        if cache_policy == "preserve" {
+            if is_vhdx {
+                after_use.push("默认保留当前槽位工作副本与构建/工具缓存供后续按相近版本复用，切勿默认执行 vhdx reset 或清空缓存（仅在槽位损坏、空间异常或用户明确要求时重置）。".to_owned());
+            } else {
+                after_use.push("默认保留当前槽位工作副本与构建/工具缓存供后续按相近版本复用，切勿随意清空缓存目录。".to_owned());
+            }
+        } else {
+            after_use.push("该工程池配置了用后重置策略（reset-on-release），任务完成并拷出产物后请按池规范清理或重置槽位。".to_owned());
+        }
+    }
+    match slot_mode {
+        "shared-pool" => {
+            after_use.push("共享池槽位后续可能被其他任务切换分支或更新，需要留存的产物/日志请及时拷出到调用方目录。".to_owned());
+        }
+        "pinned-pool" => {
+            after_use.push("这是固定独占槽位（pinnedSlot=true），不会自动收工或被池抢槽，请勿擅自解除固定独占锁。".to_owned());
+        }
+        _ => {
+            after_use.push("这是用户自管直连目录（origin=direct），FiLauncher 不管理其槽位生命周期，使用后保持目录状态可控即可。".to_owned());
+        }
+    }
+    after_use.extend(pool_cfg.after_use);
+
+    json!({
+        "slotMode": slot_mode,
+        "cachePolicy": cache_policy,
+        "isVhdx": is_vhdx,
+        "stateSummary": state_summary,
+        "beforeUse": before_use,
+        "afterUse": after_use,
+        "unholdHint": unhold_hint,
+        "poolNotes": pool_cfg.notes,
+    })
+}
+
 /// 推断工作副本类型标签（纯通用：仅依据 `pool.toml` tags 与池/卡名称提示，不做特定项目目录探测）。
 fn infer_workcopy_type(card: &Value, pool_tags: &[String]) -> &'static str {
     let lower_tags: Vec<String> = pool_tags.iter().map(|t| t.to_lowercase()).collect();
@@ -2169,7 +2370,7 @@ fn percent_decode(input: &str) -> String {
 
 fn engine_catalog_specs() -> Vec<Value> {
     vec![
-        json!({"id":"resolve","kind":"engine","label":"解析工程工作区","category":"engine","summary":"按意图或 linkName 查找工程，返回 workPath/physicalPath/revision/tools，可选自动挂槽与加租约锁"}),
+        json!({"id":"resolve","kind":"engine","label":"解析工程工作区","category":"engine","summary":"按意图或 linkName 查找工程，返回 workPath/physicalPath/revision/tools/lifecycle，可选自动挂槽与加租约锁"}),
         json!({"id":"inspect","kind":"engine","label":"刷新工程状态","category":"engine","summary":"刷新工程目录、SVN/Git 分支、revision、dirty 与 subRepos 子仓状态"}),
         json!({"id":"prepare","kind":"engine","label":"提前挂槽准备","category":"engine","summary":"为未挂槽的池化工程分配槽位并准备就绪工作副本"}),
         json!({"id":"update","kind":"engine","label":"更新工作副本","category":"engine","summary":"从 SVN 更新空闲或固定独占的池化工程工作副本"}),
@@ -2503,6 +2704,10 @@ fn card_workspace_link_name(card: &Value) -> String {
 }
 
 fn build_workspace_view(settings: &Value, card: &Value) -> Value {
+    build_workspace_view_with_hold(settings, card, None)
+}
+
+fn build_workspace_view_with_hold(settings: &Value, card: &Value, active_hold_id: Option<&str>) -> Value {
     let pooled = is_pooled(card);
     let origin = if pooled { "pool" } else { "direct" };
     let branch = card["branch"].as_str()
@@ -2574,6 +2779,7 @@ fn build_workspace_view(settings: &Value, card: &Value) -> Value {
             "agentHeld": !agent_holds.is_empty(),
             "isVhdx": vhdx.is_object(),
         },
+        "lifecycle": build_workspace_lifecycle(card, active_hold_id),
         "tools": tools,
     })
 }
@@ -3088,6 +3294,8 @@ fn execute_project_hold(state: &Shared, card_id: &str, body: &Value) -> Result<V
             if root.is_empty() || !Path::new(&root).is_dir() {
                 return Err("[HOLD_FAILED] 直连工程目录不存在或不可访问".into());
             }
+            let hydrated_direct = hydrate_project(&m, card);
+            let lifecycle = build_workspace_lifecycle(&hydrated_direct, Some(&hold_id));
             return Ok(json!({
                 "ok": true,
                 "holdId": hold_id,
@@ -3098,6 +3306,7 @@ fn execute_project_hold(state: &Shared, card_id: &str, body: &Value) -> Result<V
                 "mode": mode,
                 "label": effective_label,
                 "summary": format!("直连目录已登记 Agent 占用标识（{hold_id}，mode={mode}）"),
+                "lifecycle": lifecycle,
             }));
         }
         let hydrated = hydrate_project(&m, card);
@@ -3132,6 +3341,10 @@ fn execute_project_hold(state: &Shared, card_id: &str, body: &Value) -> Result<V
             .filter(|s| !s.is_empty())
             .unwrap_or(&hydrated_phys)
     );
+    let lifecycle = state.model.lock().ok()
+        .and_then(|m| m.projects.iter().find(|p| p["id"].as_str() == Some(card_id)).map(|c| hydrate_project(&m, c)))
+        .map(|hydrated| build_workspace_lifecycle(&hydrated, Some(&hold_id)))
+        .unwrap_or(Value::Null);
     Ok(json!({
         "ok": true,
         "holdId": hold_id,
@@ -3143,6 +3356,7 @@ fn execute_project_hold(state: &Shared, card_id: &str, body: &Value) -> Result<V
         "mode": res["mode"].as_str().unwrap_or(&mode),
         "label": effective_label,
         "summary": res["summary"].as_str().unwrap_or("已建立 Agent 保护"),
+        "lifecycle": lifecycle,
     }))
 }
 
@@ -4425,7 +4639,8 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
         };
         let m = state.model.lock().map_err(|_| "状态锁异常")?;
         let best = matched[0].clone();
-        let workspace = build_workspace_view(&m.settings, &best);
+        let active_hold_id = hold_result.get("holdId").and_then(Value::as_str);
+        let workspace = build_workspace_view_with_hold(&m.settings, &best, active_hold_id);
         let candidates: Vec<Value> = matched.iter().map(build_candidate_summary).collect();
         return Ok(json!({
             "ok": true,
@@ -6499,6 +6714,85 @@ A       F:\\slots\\s03\\AppCore\\Bar.h\n";
         })).unwrap();
         let total_err = build_auto_expand_card(&m, "full", &pool_str, "feat-b", &q_other).unwrap_err();
         assert!(total_err.contains("maxSlots=3"), "{total_err}");
+
+        fs::remove_dir_all(&pool_dir).ok();
+    }
+
+    #[test]
+    fn workspace_lifecycle_describes_shared_vhdx_pinned_direct_and_pool_toml_overrides() {
+        let pool_dir = std::env::temp_dir().join(format!("filauncher-lc-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&pool_dir).unwrap();
+        let pool_str = normalize_root(&pool_dir.to_string_lossy());
+
+        // 1) Shared VHDX pool slot with active Agent hold and dirty=true
+        let shared_card = json!({
+            "id": "c-shared",
+            "origin": "pool",
+            "poolId": "full",
+            "poolRoot": pool_str,
+            "branch": "trunk",
+            "linkName": "trunk-s03",
+            "inspection": {
+                "state": "ready",
+                "slotId": "s03",
+                "branch": "trunk",
+                "revision": 189120,
+                "dirty": true,
+                "vhdx": {"baseKey": "trunk"}
+            }
+        });
+        let lc_shared = build_workspace_lifecycle(&shared_card, Some("filauncher-agent:job-1"));
+        assert_eq!(lc_shared["slotMode"], json!("shared-pool"));
+        assert_eq!(lc_shared["cachePolicy"], json!("preserve"));
+        assert_eq!(lc_shared["isVhdx"], json!(true));
+        assert_eq!(lc_shared["unholdHint"], json!("launcher-ctl unhold --link trunk-s03 --holder job-1"));
+        assert!(lc_shared["stateSummary"].as_str().unwrap().contains("VHDX 差分盘"));
+        assert!(lc_shared["beforeUse"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().contains("dirty=true")));
+        assert!(lc_shared["afterUse"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().contains("vhdx reset")));
+        assert!(lc_shared["afterUse"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().contains("拷出")));
+
+        // 2) Pinned pool slot
+        let pinned_card = json!({
+            "id": "c-pinned",
+            "origin": "pool",
+            "pinnedSlot": true,
+            "poolId": "lite",
+            "poolRoot": pool_str,
+            "branch": "main",
+            "inspection": {"state": "ready", "slotId": "s01", "dirty": false}
+        });
+        let lc_pinned = build_workspace_lifecycle(&pinned_card, None);
+        assert_eq!(lc_pinned["slotMode"], json!("pinned-pool"));
+        assert!(lc_pinned["afterUse"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().contains("固定独占")));
+
+        // 3) Direct directory
+        let direct_card = json!({
+            "id": "c-direct",
+            "origin": "direct",
+            "root": "D:/work/MyRepo",
+            "branch": "main",
+            "inspection": {"state": "ready", "dirty": false}
+        });
+        let lc_direct = build_workspace_lifecycle(&direct_card, None);
+        assert_eq!(lc_direct["slotMode"], json!("direct"));
+        assert_eq!(lc_direct["cachePolicy"], json!("user-managed"));
+
+        // 4) pool.toml [lifecycle] override
+        fs::write(
+            pool_dir.join("pool.toml"),
+            r#"
+[lifecycle]
+cachePolicy = "reset-on-release"
+beforeUse = ["检查自定义前置条件"]
+afterUse = "按池规范重置"
+notes = ["热缓存说明"]
+"#,
+        ).unwrap();
+        let lc_override = build_workspace_lifecycle(&shared_card, None);
+        assert_eq!(lc_override["cachePolicy"], json!("reset-on-release"));
+        assert!(lc_override["beforeUse"].as_array().unwrap().iter().any(|v| v.as_str() == Some("检查自定义前置条件")));
+        assert!(lc_override["afterUse"].as_array().unwrap().iter().any(|v| v.as_str() == Some("按池规范重置")));
+        assert_eq!(lc_override["poolNotes"], json!(["热缓存说明"]));
 
         fs::remove_dir_all(&pool_dir).ok();
     }
