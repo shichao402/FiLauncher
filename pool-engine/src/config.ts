@@ -16,6 +16,12 @@ export type VhdxConfig = {
   defaultBaseSizeGB: number;
   maintRoot: string;
 };
+export type AutoExpandConfig = {
+  maxPerBranch: number | null;
+  defaultKeep: number;
+  keepByBranch: Record<string, number>;
+  minBaseFreeGiB: number;
+};
 export type PoolConfig = {
   maxSlots: number | null;
   defaultTtl: string;
@@ -27,6 +33,7 @@ export type PoolConfig = {
   patchRetentionDays: number;
   storage: { roots: StorageRoot[]; minFreeGiB: number };
   vhdx?: VhdxConfig;
+  autoExpand?: AutoExpandConfig;
   variables: Record<string, string>;
 };
 
@@ -38,11 +45,12 @@ export function hasSlotLimit(config: Pick<PoolConfig, "maxSlots">): config is { 
 
 export const CONFIG_FILE = "pool.toml";
 
-const TOP_KEYS = new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "variables"]);
+const TOP_KEYS = new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "autoExpand", "variables"]);
 const BRANCH_KEYS = new Set(["pattern", "listFrom", "recentDays"]);
 const STORAGE_KEYS = new Set(["roots", "minFreeGiB"]);
 const ROOT_KEYS = new Set(["path", "minFreeGiB"]);
 const VHDX_KEYS = new Set(["storeRoot", "storeRoots", "baseBlockSizeMB", "childBlockSizeMB", "defaultBaseSizeGB", "maintRoot"]);
+const AUTO_EXPAND_KEYS = new Set(["maxPerBranch", "defaultKeep", "keepByBranch", "minBaseFreeGiB"]);
 
 export const TTL_RE = /^(\d+)(m|h|d|w)$/;
 
@@ -167,6 +175,7 @@ export function parseConfig(text: string): PoolConfig {
   }
   const storage = parseStorage(table("storage", STORAGE_KEYS), fail, int);
   const vhdx = raw.vhdx !== undefined ? parseVhdx(table("vhdx", VHDX_KEYS), fail, int, str) : undefined;
+  const autoExpand = raw.autoExpand !== undefined ? parseAutoExpand(table("autoExpand", AUTO_EXPAND_KEYS), fail, int) : undefined;
   const variables = parseVariables(raw.variables, fail);
 
   return {
@@ -180,6 +189,7 @@ export function parseConfig(text: string): PoolConfig {
     patchRetentionDays,
     storage,
     ...(vhdx ? { vhdx } : {}),
+    ...(autoExpand ? { autoExpand } : {}),
     variables,
   };
 }
@@ -246,6 +256,38 @@ function parseVhdx(
     maintRoot = normalizeVhdxDir(str("vhdx", "maintRoot", raw.maintRoot), "maintRoot", fail);
   }
   return { storeRoot, storeRoots: collected, baseBlockSizeMB, childBlockSizeMB, defaultBaseSizeGB, maintRoot };
+}
+
+function parseAutoExpand(raw: Record<string, unknown>, fail: Fail, int: Int): AutoExpandConfig {
+  let maxPerBranch: number | null = null;
+  if (raw.maxPerBranch !== undefined) {
+    const parsed = int("autoExpand", "maxPerBranch", raw.maxPerBranch, undefined, 0);
+    if (parsed > 99) fail("autoExpand", "maxPerBranch", "不能超过 99");
+    maxPerBranch = parsed > 0 ? parsed : null;
+  }
+  const defaultKeep = int("autoExpand", "defaultKeep", raw.defaultKeep, 1, 0);
+  if (defaultKeep > 99) fail("autoExpand", "defaultKeep", "不能超过 99");
+
+  const keepByBranch: Record<string, number> = {};
+  if (raw.keepByBranch !== undefined) {
+    const val = raw.keepByBranch;
+    if (!val || typeof val !== "object" || Array.isArray(val) || val instanceof Date) {
+      fail("autoExpand", "keepByBranch", "应为表（{ trunk = 4 }）");
+    }
+    for (const [branch, count] of Object.entries(val as Record<string, unknown>)) {
+      if (!isBranchName(branch)) fail("autoExpand", `keepByBranch.${branch}`, `分支名不合法：${branch}`);
+      const n = typeof count === "bigint" ? Number(count) : count;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 99) {
+        fail("autoExpand", `keepByBranch.${branch}`, "应为 0..99 之间的整数");
+      }
+      keepByBranch[branch] = n;
+    }
+  }
+
+  const minBaseFreeGiB = int("autoExpand", "minBaseFreeGiB", raw.minBaseFreeGiB, 100, 0);
+  if (minBaseFreeGiB > 10000) fail("autoExpand", "minBaseFreeGiB", "应为 0..10000 之间的整数");
+
+  return { maxPerBranch, defaultKeep, keepByBranch, minBaseFreeGiB };
 }
 
 type Fail = (section: string, key: string | undefined, message: string) => never;

@@ -236,6 +236,7 @@ class AtomicToolsAndChainsTests(unittest.TestCase):
             "card-update",
             "cmake-build",
             "git-tool",
+            "pool-shrink",
             "provider-cmake-presets",
             "provider-git-branches",
             "provider-svn-branches",

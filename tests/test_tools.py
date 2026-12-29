@@ -27,7 +27,7 @@ class ToolsetTests(unittest.TestCase):
         self.assertIn("svn-tool", TOOLS)
         self.assertIn("git-tool", TOOLS)
         self.assertIn("cmake-build", TOOLS)
-        self.assertIn("rider-config", TOOLS)
+        self.assertNotIn("rider-config", TOOLS)
         self.assertIn("card-update", TOOLS)
         self.assertIn("card-switch-branch", TOOLS)
         self.assertIn("provider-svn-branches", TOOLS)
@@ -39,12 +39,90 @@ class ToolsetTests(unittest.TestCase):
         self.assertEqual(
             set(TOOLS.keys()),
             {
-                "svn-tool", "git-tool", "cmake-build", "rider-config",
-                "card-update", "card-switch-branch",
+                "svn-tool", "git-tool", "cmake-build",
+                "card-update", "card-switch-branch", "pool-shrink",
                 "provider-svn-branches", "provider-git-branches", "provider-cmake-presets",
                 "schedule-run", "open-program", "launcher-action",
             },
         )
+
+    def test_legacy_rider_config_cli_reports_migration_message(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            rc = cli.run_cli(["rider-config", "--project-root", "."])
+        self.assertEqual(rc, 64)
+        self.assertIn("内置工具 rider-config 已移除", buf.getvalue())
+
+    def test_pool_shrink_tool_calls_loopback_api(self) -> None:
+        captured: list[tuple[str, str, dict]] = []
+
+        def fake_api(method: str, route: str, body: dict | None = None, timeout: float = 30.0):  # noqa: ARG001
+            captured.append((method, route, dict(body or {})))
+            if method == "GET" and route == "/api/settings":
+                return {"pools": [{"id": "full"}, {"id": "lite"}]}
+            return {"ok": True, "summary": f"{route} ok", "errors": []}
+
+        with mock.patch("fitoolset.tools._launcher_api_request", side_effect=fake_api):
+            ctx = ToolContext(project_root=ROOT, dry_run=False)
+            out_single = TOOLS["pool-shrink"](ctx, {"pool": "full", "branch": "trunk", "defaultKeep": "2", "resetOverGb": "120", "preview": True})
+            self.assertIn("/api/pools/full/shrink ok", out_single)
+            self.assertEqual(captured[0], ("POST", "/api/pools/full/shrink", {
+                "branch": "trunk", "defaultKeep": 2, "resetOverGb": 120.0, "dryRun": True,
+            }))
+
+            captured.clear()
+            out_all = TOOLS["pool-shrink"](ctx, {"resetIdle": True})
+            self.assertIn("/api/pools/full/shrink ok", out_all)
+            self.assertIn("/api/pools/lite/shrink ok", out_all)
+            self.assertEqual(captured[0][0], "GET")
+            self.assertEqual(captured[1], ("POST", "/api/pools/full/shrink", {"resetIdle": True}))
+            self.assertEqual(captured[2], ("POST", "/api/pools/lite/shrink", {"resetIdle": True}))
+
+    def test_vhdx_create_child_checks_min_base_free_gib(self) -> None:
+        from collections import namedtuple
+        from fitoolset import launcher
+
+        Usage = namedtuple("Usage", ["total", "used", "free"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_dir = root / "pool"
+            pool_dir.mkdir()
+            (pool_dir / "pool.toml").write_text(
+                'svnRoot = "http://svn.example.com/repo"\n'
+                '[storage]\nroots = ["' + str(root / "slots").replace("\\", "/") + '"]\n'
+                '[vhdx]\nstoreRoot = "' + str(root / "vhdx").replace("\\", "/") + '"\n'
+                '[autoExpand]\nminBaseFreeGiB = 100\n',
+                encoding="utf-8",
+            )
+            base_dir = root / "vhdx" / "b01"
+            base_dir.mkdir(parents=True)
+            slot_dir = root / "slots" / "s01"
+            project = {"id": "c1", "origin": "pool", "poolId": "full", "poolRoot": str(pool_dir), "branch": "trunk"}
+            pool_calls: list[str] = []
+
+            def fake_pool_call(_ctx, _s, _p, tool, _args):
+                pool_calls.append(tool)
+                return {"pool": {"slots": [{"id": "s01", "branch": "trunk", "path": str(slot_dir), "phase": "switching", "op": {"kind": "create"}}]}}
+
+            def fake_pool_run(_ctx, _s, _r, tool, _args):
+                pool_calls.append(tool)
+                return {}
+
+            with mock.patch("fitoolset.launcher.os.name", "nt"), \
+                 mock.patch("fitoolset.launcher.pool_status", return_value={"slots": []}), \
+                 mock.patch("fitoolset.launcher.pool_call", side_effect=fake_pool_call), \
+                 mock.patch("fitoolset.launcher.pool_run", side_effect=fake_pool_run), \
+                 mock.patch("fitoolset.launcher._vhdx_base_store", return_value=("b01", base_dir)), \
+                 mock.patch("fitoolset.launcher.shutil.disk_usage", return_value=Usage(500 * 1024**3, 460 * 1024**3, 40 * 1024**3)), \
+                 mock.patch("fitoolset.launcher.vhdx_mod.create_child") as create_mock:
+                with self.assertRaises(ToolError) as cm:
+                    launcher.ensure_slot(ToolContext(project_root=pool_dir), {}, project)
+                self.assertEqual(cm.exception.code, "DISK_SPACE_LOW")
+                self.assertIn("abandon", pool_calls)
+                create_mock.assert_not_called()
 
     def test_svn_tool_revert_with_rules_file_and_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

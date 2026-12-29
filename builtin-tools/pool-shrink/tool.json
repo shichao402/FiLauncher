@@ -1,0 +1,63 @@
+{
+  "kind": "tool",
+  "label": "工程池缩容与子盘维护",
+  "category": "general",
+  "projectTarget": "none",
+  "exposeToAgent": true,
+  "agentDesc": "按 pool.toml [autoExpand] 默认保留数量回收超限的空闲自动扩容槽位，并可选 Reset 保留的空闲 VHDX 子盘。",
+  "deps": ["python"],
+  "description": "工程池弹性水位维护工具：只回收空闲且无占用/无保护的 auto-expand 派生槽（绝不动手工卡、固定独占卡或已认领席位），并支持按需 Reset 保留下来的空闲 VHDX 子盘；适合挂载到定时维护任务。",
+  "command": "{python} {toolsetRoot}/toolset.py pool-shrink",
+  "params": "--pool {pool} --branch {branch} --default-keep {defaultKeep} --reset-idle {resetIdle} --reset-over-gb {resetOverGb} --preview {preview}",
+  "cwd": "{toolsetRoot}",
+  "runMode": "captured",
+  "lockPolicy": "stop",
+  "paramDefs": [
+    {
+      "name": "pool",
+      "label": "工程池 ID（留空处理全部工程池）",
+      "required": false,
+      "allowCustom": true
+    },
+    {
+      "name": "branch",
+      "label": "仅处理指定分支（可选）",
+      "required": false,
+      "allowCustom": true
+    },
+    {
+      "name": "defaultKeep",
+      "label": "覆盖默认保留数量（0..99，留空按 pool.toml）",
+      "required": false,
+      "allowCustom": true
+    },
+    {
+      "name": "resetIdle",
+      "label": "Reset 全部保留的空闲 VHDX 子盘",
+      "required": false,
+      "allowCustom": false,
+      "default": "false",
+      "options": [
+        { "value": "false", "label": "否（默认）" },
+        { "value": "true", "label": "是" }
+      ]
+    },
+    {
+      "name": "resetOverGb",
+      "label": "仅 Reset 体积超过阈值（GiB）的空闲 VHDX 子盘（可选）",
+      "required": false,
+      "allowCustom": true
+    },
+    {
+      "name": "preview",
+      "label": "仅预览计划（不执行销毁或重置）",
+      "required": false,
+      "allowCustom": false,
+      "default": "false",
+      "options": [
+        { "value": "false", "label": "否（实际执行）" },
+        { "value": "true", "label": "是（仅预览）" }
+      ]
+    }
+  ]
+}

@@ -618,6 +618,25 @@ def _parse_match_patterns(raw: Any) -> list[str]:
     return out
 
 
+def _pool_auto_expand_config(root: str | Path) -> dict[str, int]:
+    """读取 pool.toml 的 [autoExpand] 段（当前仅需 minBaseFreeGiB 作为建子盘前的母盘所在盘门禁）。"""
+    defaults = {"minBaseFreeGiB": 100}
+    cfg_path = Path(root) / "pool.toml"
+    if not cfg_path.is_file():
+        return defaults
+    try:
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return defaults
+    ae = raw.get("autoExpand")
+    if not isinstance(ae, dict):
+        return defaults
+    val = ae.get("minBaseFreeGiB")
+    if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 10000:
+        defaults["minBaseFreeGiB"] = val
+    return defaults
+
+
 def _is_existing_vcs_dir(path_str: str) -> bool:
     if not path_str:
         return False
@@ -1354,6 +1373,20 @@ def mount_branch(ctx: ToolContext, settings: dict, project: dict,
     if vhdx_cfg and os.name == "nt" and not slot.get("vhdx") and not _is_existing_vcs_dir(physical):
         base_key, base_store = _vhdx_base_store(vhdx_cfg, str(project.get("branch") or ""), link_name, allow_pattern=True)
         if base_key and base_store is not None:
+            min_free_gib = _pool_auto_expand_config(root)["minBaseFreeGiB"]
+            if min_free_gib > 0:
+                try:
+                    free_gib = shutil.disk_usage(base_store).free / (1024 ** 3)
+                except OSError:
+                    free_gib = None
+                if free_gib is not None and free_gib < min_free_gib:
+                    pool_run(ctx, settings, root, "abandon", ["--slot", slot_id])
+                    raise ToolError(
+                        f"隐藏母盘 {base_key} 所在磁盘（{base_store}）剩余空间仅 {free_gib:.1f} GiB，"
+                        f"低于安全门禁 {min_free_gib} GiB，已拒绝创建新 VHDX 子盘",
+                        exit_code=21,
+                        code="DISK_SPACE_LOW",
+                    )
             child_bs = int(vhdx_cfg["childBlockSizeMB"])
             ctx.progress(f"正在从隐藏母盘 {base_key} 创建 {child_bs}MB 差分 VHDX 子盘（{slot_id}）")
             try:

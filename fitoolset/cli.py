@@ -59,8 +59,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--build-dir", default="", help="CMake 构建目录（相对 project-root 或绝对路径）")
     parser.add_argument("--config", default="Debug", help="CMake 构建配置（默认 Debug）")
     parser.add_argument("--target", default="", help="CMake 构建目标（支持逗号或空格分隔多目标顺序构建）")
-    # 通用配置目录参数（rider-config）
-    parser.add_argument("--tool-dir", default="", help="工具源里当前工具目录（含 tool.json）")
     # 内部卡片引擎工具参数（card-update / card-switch-branch）
     parser.add_argument("--project-id", default="", help="目标卡片 UUID（{projectId}）")
     parser.add_argument("--type", default="", help="工作副本类型提示（透传给 card-switch-branch）")
@@ -73,6 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--meta-tone", default="", choices=["", "info", "ok", "warn", "error"], help="card-update：徽章语气")
     parser.add_argument("--clear-meta", action="store_true", help="card-update：清除指定 --meta-key 对应的徽章")
     parser.add_argument("--rename", default="auto", choices=["auto", "always", "never"], help="card-switch-branch：分支切换后的改名策略")
+    # 工程池缩容与子盘维护参数（pool-shrink）
+    parser.add_argument("--pool", default="", help="pool-shrink：目标工程池 ID（留空处理全部工程池）")
+    parser.add_argument("--default-keep", default="", help="pool-shrink：覆盖默认保留数量（0..99）")
+    parser.add_argument("--reset-idle", nargs="?", const=True, default=False, type=boolean, help="pool-shrink：Reset 保留的空闲 VHDX 子盘")
+    parser.add_argument("--reset-over-gb", default="", help="pool-shrink：仅 Reset 超过指定 GiB 的保留空闲 VHDX 子盘")
+    parser.add_argument("--preview", nargs="?", const=True, default=False, type=boolean, help="pool-shrink：仅预览缩容/重置计划")
     return parser
 
 
@@ -86,6 +90,13 @@ def run_cli(argv: list[str] | None = None) -> int:
         from .vhdx import main as run_vhdx
 
         return run_vhdx(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "rider-config":
+        print(
+            "内置工具 rider-config 已移除，请改用外部工具源中的自包含配置工具"
+            "（在「设置 → 工具管理 → 工具源与导入」同步并覆盖更新）。",
+            file=sys.stderr,
+        )
+        return 64
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     spec = TOOL_SPECS.get(args.tool)
@@ -125,7 +136,6 @@ def run_cli(argv: list[str] | None = None) -> int:
         "config": args.config,
         "target": args.target,
         "type": args.type,
-        "toolDir": args.tool_dir,
         "projectId": args.project_id,
         "name": args.name,
         "customName": args.custom_name,
@@ -136,6 +146,11 @@ def run_cli(argv: list[str] | None = None) -> int:
         "metaTone": args.meta_tone,
         "clearMeta": args.clear_meta,
         "rename": args.rename,
+        "pool": args.pool,
+        "defaultKeep": args.default_keep,
+        "resetIdle": args.reset_idle,
+        "resetOverGb": args.reset_over_gb,
+        "preview": args.preview,
     }
 
     restore_signals = install_signal_handlers()

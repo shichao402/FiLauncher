@@ -33,7 +33,7 @@ import {
   type HostedWebInfo, type KernelHealth, type KernelNode, type NodeCapabilities,
 } from './lib/nodes';
 
-import { active, api, appIssue, branchDirName, clampGrace, DEFAULT_HOTKEY, defaultSortDir, depCall, depProgress, depsCall, depsIssue, effectiveLinkName, effectiveRunMode, filterProjects, finishTask, formatBytes, GRACE_LIMITS, GROUP_KEYS, groupProjects, holdBadge, installableDeps, isChain, isGit, isInternal, isPinnedSlot, isProvider, isSelfManaged, LINK_NAME_ERROR, loadGroupKeys, loadSort, mutexKeys, mutexOverlaps, native, normalizeRoot, plainPath, placementText, previewUpdate, projectLabel, projectVcs, saveGroupKeys, saveSort, SORT_KEYS, sortProjects, taskFailedStepIndex, taskLockConflict, toolCategory, toolCategoryLabel, updateBusy, updateCall, updateSetChannel, updateSummary, validLinkName, watchTheme, type ConcurrencyView, type CopyReceipt, type Dep, type DepsView, type GroupKey, type PaletteStatus, type ParamHistory, type Placement, type PlacementResult, type Profile, type Project, type ProjectSort, type SchedulesView, type Settings, type SortKey, type Task, type UpdateCommand, type UpdateView } from './lib/api';
+import { active, api, appIssue, branchDirName, clampGrace, DEFAULT_HOTKEY, defaultSortDir, depCall, depProgress, depsCall, depsIssue, effectiveLinkName, effectiveRunMode, filterProjects, finishTask, formatBytes, GRACE_LIMITS, GROUP_KEYS, groupProjects, holdBadge, installableDeps, isChain, isGit, isInternal, isPinnedSlot, isProvider, isSelfManaged, LINK_NAME_ERROR, loadGroupKeys, loadSort, mutexKeys, mutexOverlaps, native, normalizeRoot, plainPath, placementText, previewUpdate, projectLabel, projectVcs, saveGroupKeys, saveSort, SORT_KEYS, sortProjects, taskFailedStepIndex, taskLockConflict, toolCategory, toolCategoryLabel, updateBusy, updateCall, updateSetChannel, updateSummary, validLinkName, watchTheme, type ConcurrencyView, type CopyReceipt, type Dep, type DepsView, type GroupKey, type PaletteStatus, type ParamHistory, type Placement, type PlacementResult, type Profile, type Project, type ProjectSort, type SchedulesView, type Settings, type SortKey, type Task, type ToolSourceSyncSummary, type UpdateCommand, type UpdateView } from './lib/api';
 import { DIR_ACTION, hotkeyFromEvent, hotkeyPreview, parseHotkeyText, recordUse } from './lib/palette';
 import { fetchParamHistory, hasInteractiveParams } from './lib/params';
 
@@ -381,7 +381,7 @@ export default function App() {
         </div>
       </div>
       :page==='logs'?<div className="logs-page-wrap"><ToolLogsView initialRunId={selectedLogId} onSelectConsumed={()=>setSelectedLogId(null)} onOpenSettings={()=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection('logs');setPage('settings');}} onNotice={text=>showNotice(text)} onError={setError} onRerunStarted={id=>setSelectedLogId(id)} activeNode={activeNode} capabilities={capabilities} authRequired={authRequired}/></div>
-      :settings&&<SettingsPage key={`${activeNode?.id??'preview'}:${settingsSection}`} initialSection={settingsSection} value={settings} deps={deps} onDeps={depsAction} onSave={value=>guard(async()=>{const result=await api<{problems?:string[]}>('PUT','/api/settings',value);await refresh();showNotice(result?.problems?.length?`设置已保存；工程池同步提示：${result.problems.join('；')}`:'设置已保存');return true;})} onRemoveApp={removeApp} onError={setError} onNotice={text=>showNotice(text)}
+      :settings&&<SettingsPage key={`${activeNode?.id??'preview'}:${settingsSection}`} initialSection={settingsSection} value={settings} deps={deps} onDeps={depsAction} onSave={value=>guard(async()=>{const result=await api<{problems?:string[]}>('PUT','/api/settings',value);await refresh();showNotice(result?.problems?.length?`设置已保存；工程池同步提示：${result.problems.join('；')}`:'设置已保存');return true;})} onRemoveApp={removeApp} onToolSourceSynced={async()=>{const fresh=await api<Settings>('GET','/api/settings');await refresh();return fresh;}} onError={setError} onNotice={text=>showNotice(text)}
         projects={projects} initialProjectId={editProjectId} onInitialProjectConsumed={()=>setEditProjectId(null)} onSaveProject={saveProject} onRemoveProject={removeProjectRaw} onAddProject={()=>setAdding({})} onCopy={text=>void copy(text)} fromHome={editFromHome} onBackToHome={()=>{setEditFromHome(false);setPage('home');}}
         schedulesView={schedulesView} concurrencyView={concurrencyView} onRunSchedule={id=>guard(async()=>{const receipt=await api<{taskId:string;logId?:string;count?:number}>('POST',`/api/schedules/${encodeURIComponent(id)}/run`,{});await refresh();showNotice((receipt.count??1)>1?`定时任务已提交 ${receipt.count} 个工程流水线，按并发配额并行推进`:'定时任务已受理，可在工具日志实时查看输出',receipt.logId??receipt.taskId);return receipt;})}
         onViewTask={id=>{const found=tasks.find(t=>t.id===id);if(found?.logId){openLog(found.logId);return;}setSelectedTask(id);setTaskPanel(true)}}
@@ -1169,7 +1169,7 @@ function settingsFingerprint(s: Settings): string {
   return stableJson(s);
 }
 
-function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onError,onNotice,projects,initialProjectId,onInitialProjectConsumed,onSaveProject,onRemoveProject,onAddProject,onCopy,fromHome,onBackToHome,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onError:(e:string)=>void;onNotice:(t:string)=>void;
+function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onToolSourceSynced,onError,onNotice,projects,initialProjectId,onInitialProjectConsumed,onSaveProject,onRemoveProject,onAddProject,onCopy,fromHome,onBackToHome,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onToolSourceSynced?:(sync?:ToolSourceSyncSummary)=>Promise<Settings|undefined>;onError:(e:string)=>void;onNotice:(t:string)=>void;
 projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>void;onSaveProject:(p:Project,body:Record<string,unknown>)=>Promise<unknown>;onRemoveProject:(p:Project)=>Promise<unknown>;onAddProject:()=>void;onCopy:(text:string)=>void;fromHome?:boolean;onBackToHome?:()=>void;schedulesView:SchedulesView|null;concurrencyView:ConcurrencyView|null;onRunSchedule:(id:string)=>Promise<unknown>;onViewTask:(id:string)=>void;update:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void;activeNode:KernelNode|null;kernelHealth:KernelHealth|null;capabilities:NodeCapabilities}) {
   const [draft,setDraft]=useState(()=>structuredClone(value)),[section,setSection]=useState(initialSection),[saved,setSaved]=useState(false),[saving,setSaving]=useState(false);
   const [grace,setGrace]=useState(()=>String(value.occupancy?.graceMinutes??GRACE_LIMITS.default));
@@ -1250,6 +1250,30 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
     return ok;
   },[onRemoveApp]);
 
+  const handleToolSourceSynced=useCallback(async(sync?:ToolSourceSyncSummary)=>{
+    const fresh=await onToolSourceSynced?.(sync);
+    if(!fresh)return undefined;
+    const touched=new Set([...(sync?.updated??[]),...(sync?.adopted??[]),...(sync?.added??[])]);
+    if(touched.size>0){
+      const freshById=new Map(fresh.apps.map(a=>[a.id,a]));
+      setDraft(prev=>{
+        const nextApps=prev.apps.map(a=>{
+          if(!touched.has(a.id))return a;
+          const updated=freshById.get(a.id);
+          return updated?structuredClone(updated):a;
+        });
+        const existingIds=new Set(nextApps.map(a=>a.id));
+        for(const id of sync?.added??[]){
+          if(existingIds.has(id))continue;
+          const added=freshById.get(id);
+          if(added){nextApps.push(structuredClone(added));existingIds.add(id);}
+        }
+        return {...prev,apps:nextApps};
+      });
+    }
+    return fresh;
+  },[onToolSourceSynced]);
+
   const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='vhdx'?'以树状拓扑直观管理工程池的 VHDX 隐藏母盘、分支派生路由规则与子盘生命周期；修改即时写入 pool.toml 与母盘清单。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
 
   return <div className="settings-layout">
@@ -1285,7 +1309,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
       <div className={`settings-body ${workbenchSection?'workbench':'scrollable'}`}>
         {section==='projects'&&<ProjectsSettings projects={projects} settings={value} initialProjectId={initialProjectId} onInitialProjectConsumed={onInitialProjectConsumed} onSaveProject={onSaveProject} onRemoveProject={onRemoveProject} onAddProject={onAddProject} onOpenSet={setId=>{setTargetSetId(setId);setSection('sets');}} onCopy={onCopy}/>}
         {section==='vhdx'&&<VhdxTreeSettings pools={value.pools} onError={onError}/>}
-        {section==='apps'&&<ToolsSettings draft={draft} setDraft={setDraft} paramHistory={paramHistory} onRemoveApp={handleRemoveApp} onError={onError} onNotice={onNotice}/>}
+        {section==='apps'&&<ToolsSettings draft={draft} setDraft={setDraft} paramHistory={paramHistory} onRemoveApp={handleRemoveApp} onToolSourceSynced={handleToolSourceSynced} onError={onError} onNotice={onNotice}/>}
         {section==='sets'&&<SetsSettings draft={draft} setDraft={setDraft} initialSetId={targetSetId} onInitialSetConsumed={()=>setTargetSetId(null)}/>}
         {section==='schedules'&&<SchedulesSettings draft={draft} saved={value} setDraft={setDraft} view={schedulesView} onRun={onRunSchedule} onViewTask={onViewTask}/>}
         {!workbenchSection&&<div className="settings-body-inner">

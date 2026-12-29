@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { ToolsSettings, compareScannedTool } from './ToolsSettings';
+import { ToolsSettings, compareScannedTool, resolveSourceSyncStatus } from './ToolsSettings';
 import * as launcherApi from './lib/api';
 import { previewSettings, type ScannedTool, type Settings, type ToolSourceView } from './lib/api';
 
@@ -77,10 +77,11 @@ const sampleSource: ToolSourceView = {
   ],
 };
 
-function Harness({ initial, onNotice = vi.fn(), onError = vi.fn() }: {
+function Harness({ initial, onNotice = vi.fn(), onError = vi.fn(), onToolSourceSynced }: {
   initial: Settings;
   onNotice?: (t: string) => void;
   onError?: (e: string) => void;
+  onToolSourceSynced?: (sync?: launcherApi.ToolSourceSyncSummary) => Promise<Settings | undefined>;
 }) {
   const [draft, setDraft] = useState<Settings>(() => structuredClone(initial));
   return (
@@ -92,6 +93,7 @@ function Harness({ initial, onNotice = vi.fn(), onError = vi.fn() }: {
         setDraft(prev => ({ ...prev, apps: prev.apps.filter(a => a.id !== id) }));
         return true;
       }}
+      onToolSourceSynced={onToolSourceSynced}
       onError={onError}
       onNotice={onNotice}
     />
@@ -254,5 +256,86 @@ describe('ToolsSettings workbench', () => {
     fireEvent.click(within(chainRow).getByRole('button', { name: /去编辑/ }));
     expect(screen.getByRole('tab', { name: /已配置工具/ }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByRole('heading', { name: '外部同步链' })).toBeTruthy();
+  });
+
+  it('tracks sourceDigest, shows customized status, restores default, and triggers sync callback', async () => {
+    const srcWithDigest: ToolSourceView = {
+      ...structuredClone(sampleSource),
+      tools: [
+        {
+          id: 'ext-tool',
+          label: '外部工具',
+          description: '原始描述',
+          kind: 'tool',
+          category: 'project',
+          command: 'python orig.py',
+          params: '',
+          track: '',
+          runMode: 'captured',
+          cwd: '{projectRoot}',
+          path: '.cache/ext-tool/tool.json',
+          sourceDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          syncStatus: 'customized',
+        },
+      ],
+    };
+    const apiSpy = vi.spyOn(launcherApi, 'api').mockImplementation(async (method, route) => {
+      if (method === 'GET' && route === '/api/tool-source') return structuredClone(srcWithDigest) as never;
+      if (method === 'POST' && route === '/api/tool-source/sync') {
+        return {
+          ok: true,
+          status: '已更新',
+          tools: srcWithDigest.tools,
+          builtinTools: srcWithDigest.builtinTools,
+          settingsChanged: true,
+          sync: {
+            updated: ['osg-abru'],
+            added: ['osg-sync'],
+            adopted: [],
+            skipped: [{ id: 'ext-tool', label: '外部工具', reason: 'customized' }],
+          },
+        } as never;
+      }
+      return {} as never;
+    });
+
+    const onNotice = vi.fn();
+    const onToolSourceSynced = vi.fn(async () => undefined);
+    const initial: Settings = {
+      ...structuredClone(previewSettings),
+      apps: [
+        {
+          id: 'ext-tool',
+          label: '外部工具',
+          description: '原始描述',
+          kind: 'tool',
+          category: 'project',
+          command: 'python local_edit.py',
+          params: '',
+          track: '',
+          console: false,
+          runMode: 'captured',
+          cwd: '{projectRoot}',
+          sourceDigest: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        },
+      ],
+    };
+    expect(resolveSourceSyncStatus(srcWithDigest.tools[0], initial.apps[0])).toBe('customized');
+
+    render(<Harness initial={initial} onNotice={onNotice} onToolSourceSynced={onToolSourceSynced} />);
+
+    // 已配置工具页显示「本地已改」和「恢复源默认」
+    expect(await screen.findByText('本地已改')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '恢复源默认' }));
+    expect(await screen.findByText('跟随工具源')).toBeTruthy();
+
+    // 切到工具源页签并点击同步，触发 onToolSourceSynced 与摘要提示
+    fireEvent.click(screen.getByRole('tab', { name: /工具源与导入/ }));
+    fireEvent.click(screen.getByRole('button', { name: '同步并扫描' }));
+    await waitFor(() => expect(onToolSourceSynced).toHaveBeenCalledTimes(1));
+    expect(apiSpy).toHaveBeenCalledWith('POST', '/api/tool-source/sync', {});
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('自动更新 1 个'));
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('补齐依赖 1 个'));
+    expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('跳过 1 个（本地已修改）'));
   });
 });

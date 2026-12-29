@@ -618,7 +618,7 @@ export const TRACK_MODE_OPTIONS: {value:TrackMode; label:string; desc:string}[] 
   {value:'window', label:'窗口标题模板', desc:'进程存活 + 可见主窗口标题匹配 {path}/{dirName}/{projectName}/{branch} 模板'},
 ];
 /** kind 区分原子工具(tool)/参数提供器(provider)/声明式工具链(chain)；command 是整行启动命令；steps 为工具链步骤序列；helper 仅作旧字段兼容。 */
-export type Profile = {id:string;label:string;description?:string;kind?:ToolKind;internal?:boolean;readonly?:boolean;exposeToAgent?:boolean;agentDesc?:string;steps?:ChainStep[];onError?:OnErrorMap;category?:string;projectTarget?:ProjectTarget;deps?:string[];command:string;params?:string;vars?:string[];paramDefs?:ParamDef[];helper?:boolean;track:string;trackWindow?:string;trackMode?:TrackMode;trackExcludeArgs?:string[];console:boolean;runMode?:RunMode;cwd:string;once?:boolean;mutex?:string|string[];concurrency?:string|string[];conflictProcesses?:string[];lockPolicy?:LockPolicy;timeoutSec?:number};
+export type Profile = {id:string;label:string;description?:string;kind?:ToolKind;internal?:boolean;readonly?:boolean;exposeToAgent?:boolean;agentDesc?:string;steps?:ChainStep[];onError?:OnErrorMap;category?:string;projectTarget?:ProjectTarget;deps?:string[];command:string;params?:string;vars?:string[];paramDefs?:ParamDef[];helper?:boolean;track:string;trackWindow?:string;trackMode?:TrackMode;trackExcludeArgs?:string[];console:boolean;runMode?:RunMode;cwd:string;once?:boolean;mutex?:string|string[];concurrency?:string|string[];conflictProcesses?:string[];lockPolicy?:LockPolicy;timeoutSec?:number;sourceDigest?:string};
 export function conflictProcessList(v?:string|string[]):string[] {
   const raw = Array.isArray(v) ? v : (v ? [v] : []);
   return [...new Set(raw.flatMap(k => String(k).split(/[,，\r\n]+/)).map(k => k.trim()).filter(Boolean))];
@@ -674,7 +674,7 @@ export function autoTrack(command:string):string {
   return '不识别';
 }
 export type ToolSource = {url:string;keyPath:string;username:string;passwordEnc?:string;password?:string};
-export type ScannedTool = {id:string;label:string;description:string;kind?:ToolKind;internal?:boolean;readonly?:boolean;builtin?:boolean;exposeToAgent?:boolean;agentDesc?:string;steps?:ChainStep[];onError?:OnErrorMap;category?:string;projectTarget?:ProjectTarget;deps?:string[];command:string;params?:string;vars?:string[];paramDefs?:ParamDef[];helper?:boolean;path:string;once?:boolean;mutex?:string|string[];concurrency?:string|string[];conflictProcesses?:string[];lockPolicy?:LockPolicy;timeoutSec?:number;console?:boolean;runMode?:RunMode;track?:string;trackWindow?:string;trackMode?:TrackMode;trackExcludeArgs?:string[];cwd?:string};
+export type ScannedTool = {id:string;label:string;description:string;kind?:ToolKind;internal?:boolean;readonly?:boolean;builtin?:boolean;exposeToAgent?:boolean;agentDesc?:string;steps?:ChainStep[];onError?:OnErrorMap;category?:string;projectTarget?:ProjectTarget;deps?:string[];command:string;params?:string;vars?:string[];paramDefs?:ParamDef[];helper?:boolean;path:string;once?:boolean;mutex?:string|string[];concurrency?:string|string[];conflictProcesses?:string[];lockPolicy?:LockPolicy;timeoutSec?:number;console?:boolean;runMode?:RunMode;track?:string;trackWindow?:string;trackMode?:TrackMode;trackExcludeArgs?:string[];cwd?:string;sourceDigest?:string;syncStatus?:'new'|'synced'|'changed'|'customized';upstreamChanged?:boolean};
 export type LogsConfig = {dir:string;retentionDays:number;maxTotalMb:number;maxFileMb:number};
 export const LOGS_DEFAULTS:LogsConfig={dir:'',retentionDays:14,maxTotalMb:500,maxFileMb:50};
 export type LogArtifact = {label:string;path:string};
@@ -710,6 +710,9 @@ export function mutexOverlaps(a?:string|string[],b?:string|string[]):boolean {
   const keys=mutexKeys(b);
   return mutexKeys(a).some(k=>keys.includes(k));
 }
+export type ToolSourceSyncSkipped = {id:string;label:string;reason:'customized'|'untracked'|string};
+export type ToolSourceSyncSummary = {updated:string[];added:string[];adopted:string[];skipped:ToolSourceSyncSkipped[]};
+export type ToolSourceSyncResult = {ok:boolean;status:string;builtinTools?:ScannedTool[];tools:ScannedTool[];sync?:ToolSourceSyncSummary;settingsChanged?:boolean};
 export type ToolSourceView = {source:{url:string;keyPath:string;username:string;hasPassword:boolean};root:string;synced:boolean;builtinTools?:ScannedTool[];tools:ScannedTool[]};
 export type Settings = {runtime:{python:string;node:string;toolsetRoot:string;poolEntry:string};pools:Pool[];sets:ProjectSet[];apps:Profile[];schedules?:Schedule[];concurrency?:Record<string,number>;appearance:{theme:string;closeToTray:boolean;notifications:boolean};occupancy:{graceMinutes:number};launch?:{allowLinks:boolean};logs?:LogsConfig;palette:{enabled:boolean;hotkey:string};toolSource?:ToolSource};
 export const GRACE_LIMITS={min:1,max:1440,default:30} as const;

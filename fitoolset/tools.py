@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from .launcher import cmd_launcher_action, cmd_open_program, cmd_schedule_run
-from .rider_config import apply as apply_rider_config
 from .runtime import CHILD_ENV, ToolContext, ToolError, run
 
 
@@ -734,14 +733,6 @@ def cmd_cmake_build(ctx: ToolContext, args: dict) -> str:
     return f"CMake 构建完成（{' → '.join(targets)}｜{config}）"
 
 
-def cmd_rider_config(ctx: ToolContext, args: dict) -> str:
-    """通用 Rider .idea 同步工具：按 tool.json 指定的参考目录与 relativeTargets 同步配置。"""
-    tool_dir = Path(str(args.get("toolDir") or ""))
-    if ctx.dry_run:
-        return f"dry-run：将把 {tool_dir} 的 Rider 配置同步到 {ctx.project_root}"
-    return apply_rider_config(ctx, ctx.project_root, tool_dir)
-
-
 # ==================== 标准动态参数提供器（kind: provider） ====================
 
 def _emit_provider_options(options: list[dict[str, str]]) -> str:
@@ -1236,6 +1227,67 @@ def cmd_card_switch_branch(ctx: ToolContext, args: dict) -> str:
     return msg
 
 
+def cmd_pool_shrink(ctx: ToolContext, args: dict) -> str:
+    """按 pool.toml [autoExpand] 默认保留数量缩容超限空闲自动扩容槽，并可选 Reset 空闲 VHDX 子盘。"""
+    raw_pool = str(args.get("pool") or "").strip()
+    if raw_pool:
+        pool_ids = [raw_pool]
+    else:
+        settings = _launcher_api_request("GET", "/api/settings", timeout=15.0)
+        pools = settings.get("pools") if isinstance(settings, dict) else []
+        pool_ids = [
+            str(p.get("id") or "").strip()
+            for p in (pools or [])
+            if isinstance(p, dict) and str(p.get("id") or "").strip()
+        ]
+        if not pool_ids:
+            return "当前未配置任何工程池，跳过缩容维护"
+
+    payload: dict[str, Any] = {}
+    branch = str(args.get("branch") or "").strip()
+    if branch:
+        payload["branch"] = branch
+    default_keep_raw = str(args.get("defaultKeep") if args.get("defaultKeep") is not None else "").strip()
+    if default_keep_raw:
+        try:
+            default_keep = int(default_keep_raw)
+        except ValueError as exc:
+            raise ToolError(f"--default-keep 须为 0..99 的整数：{default_keep_raw}", exit_code=64) from exc
+        if not (0 <= default_keep <= 99):
+            raise ToolError(f"--default-keep 须为 0..99 的整数：{default_keep}", exit_code=64)
+        payload["defaultKeep"] = default_keep
+    if bool(args.get("resetIdle")):
+        payload["resetIdle"] = True
+    reset_over_raw = str(args.get("resetOverGb") if args.get("resetOverGb") is not None else "").strip()
+    if reset_over_raw:
+        try:
+            reset_over = float(reset_over_raw)
+        except ValueError as exc:
+            raise ToolError(f"--reset-over-gb 须为正数：{reset_over_raw}", exit_code=64) from exc
+        if reset_over <= 0:
+            raise ToolError(f"--reset-over-gb 须为正数：{reset_over}", exit_code=64)
+        payload["resetOverGb"] = reset_over
+    if ctx.dry_run or bool(args.get("preview")):
+        payload["dryRun"] = True
+
+    summaries: list[str] = []
+    errors: list[str] = []
+    for pid in pool_ids:
+        route = f"/api/pools/{urllib.parse.quote(pid, safe='')}/shrink"
+        res = _launcher_api_request("POST", route, payload, timeout=1800.0)
+        summary = str(res.get("summary") or f"工程池 {pid} 处理完成")
+        ctx.log(summary)
+        summaries.append(summary)
+        for err in res.get("errors") or []:
+            if isinstance(err, dict):
+                errors.append(f"{pid}/{err.get('slot')}: {err.get('error')}")
+            else:
+                errors.append(f"{pid}: {err}")
+    if errors:
+        raise ToolError("部分槽位缩容/重置失败：" + "；".join(errors), exit_code=1)
+    return "；".join(summaries)
+
+
 RootPolicy = Literal["required", "optional", "allow_missing"]
 
 
@@ -1253,11 +1305,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "open-program": ToolSpec(cmd_open_program, root="optional"),
     "card-update": ToolSpec(cmd_card_update, root="optional"),
     "card-switch-branch": ToolSpec(cmd_card_switch_branch, root="optional"),
+    "pool-shrink": ToolSpec(cmd_pool_shrink, root="optional"),
     # 通用原子工具（svn-tool / git-tool 支持首次检出/克隆到尚不存在的目录）
     "svn-tool": ToolSpec(cmd_svn_tool, root="allow_missing"),
     "git-tool": ToolSpec(cmd_git_tool, root="allow_missing"),
     "cmake-build": ToolSpec(cmd_cmake_build),
-    "rider-config": ToolSpec(cmd_rider_config),
     # 动态参数提供器（kind: provider，纯 JSON 输出到 stdout）
     "provider-svn-branches": ToolSpec(cmd_provider_svn_branches, root="optional", raw_stdout=True),
     "provider-git-branches": ToolSpec(cmd_provider_git_branches, root="optional", raw_stdout=True),

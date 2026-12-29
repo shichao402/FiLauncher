@@ -50,6 +50,12 @@ minFreeGiB = 150
 
 [variables]
 checkout_profile = "full"
+
+[autoExpand]
+maxPerBranch = 8                 # 可选：单分支硬上限（1..99），调用方 --max-branch-slots 不能突破
+defaultKeep = 1                  # 可选：定时缩容默认每分支保留数量（0..99，缺省 1）
+keepByBranch = { trunk = 4 }     # 可选：按分支覆写默认保留数量
+minBaseFreeGiB = 100             # 可选：创建 VHDX 子盘前母盘所在盘最小剩余 GiB（0 关闭，缺省 100）
 ```
 
 - `[variables]` 是池级自定义变量表：键须为 `[a-z][a-z0-9_]*`，值为单行字符串（≤512 字符），缺省为空表。与每个槽的 `variables` 一起，供维护工具命令/参数以 `{pool.xxx}` / `{slot.xxx}` 引用；分支对齐用 `{slot.bind_svn_branch}`。精简/全量等差异由变量与工具参数表达，不绑定池类型。

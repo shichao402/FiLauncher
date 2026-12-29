@@ -17,7 +17,8 @@ import {
   toolKindLabel, trackExcludeArgList, TRACK_MODE_OPTIONS,
   type LockPolicy, type ParamHistory, type Profile, type ProjectTarget,
   type RunMode, type ScannedTool, type Settings, type ToolKind, type ToolSource,
-  type ToolSourceView, type TrackMode,
+  type ToolSourceSyncResult, type ToolSourceSyncSummary, type ToolSourceView,
+  type TrackMode,
 } from './lib/api';
 
 function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
@@ -61,6 +62,7 @@ export function toProfileFromScanned(t: ScannedTool): Profile {
     runMode: rm,
     console: rm === 'terminal',
     cwd: t.cwd ?? '{projectRoot}',
+    sourceDigest: t.sourceDigest || undefined,
   };
 }
 
@@ -167,6 +169,20 @@ export function compareScannedTool(scanned: ScannedTool, existing?: Profile): 'n
   return a === b ? 'synced' : 'changed';
 }
 
+export type SourceSyncStatus = 'new' | 'synced' | 'changed' | 'customized';
+
+export function resolveSourceSyncStatus(scanned: ScannedTool, existing?: Profile): SourceSyncStatus {
+  if (!existing) return 'new';
+  if (compareScannedTool(scanned, existing) === 'synced') return 'synced';
+  if (
+    existing.sourceDigest
+    && (scanned.sourceDigest === existing.sourceDigest || scanned.syncStatus === 'customized')
+  ) {
+    return 'customized';
+  }
+  return 'changed';
+}
+
 function CollapsibleSection({
   title,
   summary,
@@ -198,7 +214,7 @@ function CollapsibleSection({
 
 type ToolKindFilter = 'all' | 'chain' | 'tool' | 'provider' | 'internal';
 type SourceOriginFilter = 'all' | 'builtin' | 'remote';
-type SourceStatusFilter = 'all' | 'new' | 'changed' | 'synced';
+type SourceStatusFilter = 'all' | 'new' | 'changed' | 'customized' | 'synced';
 type SectionKey = 'params' | 'track' | 'scheduling' | 'visibility';
 
 function formatTimeoutShort(sec: number): string {
@@ -211,6 +227,7 @@ export function ToolsSettings({
   setDraft,
   paramHistory,
   onRemoveApp,
+  onToolSourceSynced,
   onError,
   onNotice,
 }: {
@@ -218,6 +235,7 @@ export function ToolsSettings({
   setDraft: (s: Settings) => void;
   paramHistory: ParamHistory;
   onRemoveApp: (id: string) => Promise<unknown>;
+  onToolSourceSynced?: (sync?: ToolSourceSyncSummary) => Promise<Settings | undefined>;
   onError: (e: string) => void;
   onNotice: (t: string) => void;
 }) {
@@ -297,18 +315,22 @@ export function ToolsSettings({
   );
 
   const allSourceEntries = useMemo(() => {
-    const items: Array<{ key: string; origin: 'builtin' | 'remote'; tool: ScannedTool; status: 'new' | 'synced' | 'changed' }> = [];
+    const items: Array<{ key: string; origin: 'builtin' | 'remote'; tool: ScannedTool; status: SourceSyncStatus }> = [];
     for (const t of builtinTools) {
-      items.push({ key: `builtin:${t.id}`, origin: 'builtin', tool: t, status: compareScannedTool(t, existingById.get(t.id)) });
+      items.push({ key: `builtin:${t.id}`, origin: 'builtin', tool: t, status: resolveSourceSyncStatus(t, existingById.get(t.id)) });
     }
     for (const t of remoteTools) {
-      items.push({ key: `remote:${t.id}`, origin: 'remote', tool: t, status: compareScannedTool(t, existingById.get(t.id)) });
+      items.push({ key: `remote:${t.id}`, origin: 'remote', tool: t, status: resolveSourceSyncStatus(t, existingById.get(t.id)) });
     }
     return items;
   }, [builtinTools, remoteTools, existingById]);
 
   const changedCount = useMemo(
     () => allSourceEntries.filter(e => e.status === 'changed').length,
+    [allSourceEntries],
+  );
+  const customizedCount = useMemo(
+    () => allSourceEntries.filter(e => e.status === 'customized').length,
     [allSourceEntries],
   );
 
@@ -377,12 +399,32 @@ export function ToolsSettings({
   const source = draft.toolSource ?? { url: '', keyPath: '', username: '' };
   const patchSource = (p: Partial<ToolSource>) => setDraft({ ...draft, toolSource: { ...source, ...p } });
 
-  const syncSource = async () => {
+  const syncSource = async (force = false) => {
     setSourceSyncing(true);
     try {
-      await api('POST', '/api/tool-source/sync', {});
+      const res = await api<ToolSourceSyncResult>('POST', '/api/tool-source/sync', force ? { force: true } : {});
+      if (res?.settingsChanged) {
+        await onToolSourceSynced?.(res.sync);
+      }
       loadSource();
-      onNotice('已同步并扫描工具源');
+      const sync = res?.sync;
+      if (sync && (sync.updated.length || sync.added.length || sync.adopted.length || sync.skipped.length)) {
+        const parts: string[] = [];
+        if (sync.updated.length) parts.push(`自动更新 ${sync.updated.length} 个`);
+        if (sync.added.length) parts.push(`补齐依赖 ${sync.added.length} 个`);
+        if (sync.adopted.length) parts.push(`建基线 ${sync.adopted.length} 个`);
+        if (sync.skipped.length) {
+          const custom = sync.skipped.filter(s => s.reason === 'customized').length;
+          const untracked = sync.skipped.length - custom;
+          const detail: string[] = [];
+          if (custom) detail.push('本地已修改');
+          if (untracked) detail.push('未追踪基准');
+          parts.push(`跳过 ${sync.skipped.length} 个（${detail.join('、')}）`);
+        }
+        onNotice(`已同步工具源：${parts.join('，')}`);
+      } else {
+        onNotice('已同步并扫描工具源');
+      }
     } catch (e) {
       onError(String(e));
     } finally {
@@ -655,6 +697,9 @@ export function ToolsSettings({
                     </span>
                   </>;
 
+              const sourceScanned = sourceCatalog.get(profile.id);
+              const sourceStatusForProfile = sourceScanned ? resolveSourceSyncStatus(sourceScanned, profile) : null;
+
               return (
                 <>
                   <div className="detail-header">
@@ -670,8 +715,27 @@ export function ToolsSettings({
                           {toolCategoryLabel(profile.category)}
                         </span>
                       )}
+                      {sourceStatusForProfile === 'synced' && (
+                        <span className="badge ready" title="与工具源保持一致，同步时自动跟随更新">跟随工具源</span>
+                      )}
+                      {sourceStatusForProfile === 'customized' && (
+                        <span className="badge warn" title="自动同步会保留本地修改">本地已改</span>
+                      )}
+                      {sourceStatusForProfile === 'changed' && (
+                        <span className="badge blocked" title="工具源中有新版本可用">源有更新</span>
+                      )}
                     </div>
                     <div className="detail-header-actions">
+                      {sourceStatusForProfile === 'customized' && (
+                        <Button size="sm" variant="outline" onClick={() => importTools([profile.id], true)}>
+                          恢复源默认
+                        </Button>
+                      )}
+                      {sourceStatusForProfile === 'changed' && (
+                        <Button size="sm" variant="outline" onClick={() => importTools([profile.id], true)}>
+                          更新定义
+                        </Button>
+                      )}
                       {!confirmDelete ? (
                         <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}>
                           <Trash2 size={13} />删除{chain ? '工具链' : '工具'}
@@ -996,7 +1060,12 @@ export function ToolsSettings({
               )}
             </div>
             <div className="source-bar-actions">
-              <Button size="sm" disabled={sourceSyncing} onClick={() => void syncSource()}>
+              {(changedCount > 0 || customizedCount > 0) && (
+                <Button size="sm" variant="outline" disabled={sourceSyncing} onClick={() => void syncSource(true)}>
+                  强制覆盖同步
+                </Button>
+              )}
+              <Button size="sm" disabled={sourceSyncing} onClick={() => void syncSource(false)}>
                 {sourceSyncing ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
                 {sourceSyncing ? '同步中…' : '同步并扫描'}
               </Button>
@@ -1070,6 +1139,7 @@ export function ToolsSettings({
               <option value="all">全部状态</option>
               <option value="new">未导入</option>
               <option value="changed">可更新</option>
+              <option value="customized">本地已改</option>
               <option value="synced">已同步</option>
             </select>
             <select aria-label="源工具类型筛选" value={sourceKind} onChange={e => setSourceKind(e.target.value as 'all' | ToolKind)}>
@@ -1117,9 +1187,10 @@ export function ToolsSettings({
               const chainBadge = hasNesting && chainMeta
                 ? `工具链 · ${stepList.length} 步（共 ${chainMeta.atomicSteps.length} 步）`
                 : `工具链 · ${stepList.length} 步`;
-              const statusLabel = status === 'new' ? '未导入' : status === 'changed' ? '可更新' : '已同步';
-              const statusClass = status === 'new' ? 'unchecked' : status === 'changed' ? 'blocked' : 'ready';
-              const actionLabel = status === 'new' ? '加入（含依赖）' : status === 'changed' ? '更新定义' : '重新导入';
+              const statusLabel = status === 'new' ? '未导入' : status === 'customized' ? '本地已改' : status === 'changed' ? '可更新' : '已同步';
+              const statusClass = status === 'new' ? 'unchecked' : status === 'customized' ? 'warn' : status === 'changed' ? 'blocked' : 'ready';
+              const statusTitle = status === 'customized' ? '自动同步会保留本地修改' : undefined;
+              const actionLabel = status === 'new' ? '加入（含依赖）' : status === 'customized' ? '恢复源默认' : status === 'changed' ? '更新定义' : '重新导入';
               return (
                 <div className={`source-row${expanded ? ' expanded' : ''}`} role="listitem" key={key}>
                   <div className="source-row-main">
@@ -1148,7 +1219,7 @@ export function ToolsSettings({
                       <p className="source-row-desc" title={t.description || t.id}>{t.description || t.id}</p>
                     </div>
                     <div className="source-row-actions">
-                      <span className={`badge ${statusClass}`}>
+                      <span className={`badge ${statusClass}`} title={statusTitle}>
                         {status === 'synced' && <Check size={11} />}
                         {statusLabel}
                       </span>

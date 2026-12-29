@@ -64,6 +64,38 @@ describe('pool.toml v2', () => {
     expect(c.tags).toEqual([]);
   });
 
+  it('parses [autoExpand] with defaults and validates bounds', () => {
+    const c = parseConfig(
+      `maxSlots = 16\nsvnRoot = "http://x"\nprojects = []\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\nmaxPerBranch = 8\ndefaultKeep = 1\nkeepByBranch = { trunk = 4 }\nminBaseFreeGiB = 120\n`,
+    );
+    expect(c.autoExpand).toEqual({
+      maxPerBranch: 8,
+      defaultKeep: 1,
+      keepByBranch: { trunk: 4 },
+      minBaseFreeGiB: 120,
+    });
+
+    const d = parseConfig(
+      `svnRoot = "http://x"\nprojects = []\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\n`,
+    );
+    expect(d.autoExpand).toEqual({
+      maxPerBranch: null,
+      defaultKeep: 1,
+      keepByBranch: {},
+      minBaseFreeGiB: 100,
+    });
+
+    for (const bad of [
+      `svnRoot = "http://x"\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\nunknown = 1\n`,
+      `svnRoot = "http://x"\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\nmaxPerBranch = 100\n`,
+      `svnRoot = "http://x"\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\ndefaultKeep = -1\n`,
+      `svnRoot = "http://x"\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\nkeepByBranch = { trunk = 100 }\n`,
+      `svnRoot = "http://x"\n[storage]\nroots = ["${ALT_SLOTS}"]\n[autoExpand]\nminBaseFreeGiB = 10001\n`,
+    ]) {
+      expect(() => parseConfig(bad)).toThrow();
+    }
+  });
+
   it('pegs only when a revision is given', () => {
     const c = parseConfig(base);
     expect(pegUrl(c, 'trunk')).toBe('http://svn.example.com/DemoApp/Client/trunk');

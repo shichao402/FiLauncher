@@ -233,11 +233,11 @@ export function viewRetired(state: PoolState): RetiredSlotView[] {
   });
 }
 
-export type PoolView = { root: string; maxSlots: number | null; projects: string[]; tags: string[]; storage: PoolConfig["storage"]; vhdx: PoolConfig["vhdx"] | null; variables: Record<string, string>; slots: SlotView[]; retired: RetiredSlotView[] };
+export type PoolView = { root: string; maxSlots: number | null; projects: string[]; tags: string[]; storage: PoolConfig["storage"]; vhdx: PoolConfig["vhdx"] | null; autoExpand: PoolConfig["autoExpand"] | null; variables: Record<string, string>; slots: SlotView[]; retired: RetiredSlotView[] };
 
 export function poolView(pool: Pool, state: PoolState): PoolView {
   return { root: pool.root, maxSlots: pool.config.maxSlots ?? null, projects: pool.config.projects, tags: pool.config.tags, storage: pool.config.storage,
-    vhdx: pool.config.vhdx ?? null, variables: { ...pool.config.variables }, slots: viewSlots(pool, state), retired: viewRetired(state) };
+    vhdx: pool.config.vhdx ?? null, autoExpand: pool.config.autoExpand ?? null, variables: { ...pool.config.variables }, slots: viewSlots(pool, state), retired: viewRetired(state) };
 }
 
 const STATE_TEXT: Record<SlotView["state"], string> = {

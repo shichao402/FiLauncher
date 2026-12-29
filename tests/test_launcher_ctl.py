@@ -974,17 +974,32 @@ class LauncherCtlTests(unittest.TestCase):
         self.assertEqual(payload["version"], "0.9.0")
 
     def test_tool_source_status_and_sync(self) -> None:
+        captured_bodies: list[dict] = []
+
+        def handle_sync(_p, body):
+            captured_bodies.append(dict(body or {}))
+            return (200, {
+                "ok": True,
+                "status": "已更新：Already up to date.",
+                "tools": [{"id": "osg-bundle-video"}, {"id": "osg-abru"}],
+                "sync": {
+                    "updated": ["osg-rider-config", "osg-abru"],
+                    "added": ["osg-sync"],
+                    "adopted": [],
+                    "skipped": [{"id": "rider", "label": "Rider", "reason": "customized"}],
+                },
+            })
+
         self.srv.route("GET", "/api/tool-source", lambda _p, _b: (200, {
             "source": {"url": "git@example.com:team/OSGToolset.git"},
             "root": "C:\\FiLauncher\\tool-source",
             "synced": True,
-            "tools": [{"id": "osg-bundle-video"}, {"id": "osg-abru"}],
+            "tools": [
+                {"id": "osg-bundle-video", "syncStatus": "changed"},
+                {"id": "osg-abru", "syncStatus": "customized"},
+            ],
         }))
-        self.srv.route("POST", "/api/tool-source/sync", lambda _p, _b: (200, {
-            "ok": True,
-            "status": "已更新：Already up to date.",
-            "tools": [{"id": "osg-bundle-video"}, {"id": "osg-abru"}],
-        }))
+        self.srv.route("POST", "/api/tool-source/sync", handle_sync)
 
         rc, out, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "status", "--json"])
         self.assertEqual(rc, launcher_ctl.EXIT_OK)
@@ -996,6 +1011,8 @@ class LauncherCtlTests(unittest.TestCase):
         rc, out_text, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "status"])
         self.assertEqual(rc, launcher_ctl.EXIT_OK)
         self.assertIn("synced:  yes", out_text)
+        self.assertIn("drifted: 1", out_text)
+        self.assertIn("custom:  1", out_text)
 
         rc, out_sync, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync", "--json"])
         self.assertEqual(rc, launcher_ctl.EXIT_OK)
@@ -1006,6 +1023,57 @@ class LauncherCtlTests(unittest.TestCase):
         rc, out_sync_text, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync"])
         self.assertEqual(rc, launcher_ctl.EXIT_OK)
         self.assertIn("OK  已更新", out_sync_text)
+        self.assertIn("updated: osg-rider-config, osg-abru", out_sync_text)
+        self.assertIn("added:   osg-sync", out_sync_text)
+        self.assertIn("skipped: rider (customized)", out_sync_text)
+
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync", "--force", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        rc, _, _ = _run_ctl(["--data-dir", str(self.data_dir), "tool-source", "sync", "--no-apply", "--json"])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+
+        self.assertEqual(captured_bodies[0], {"apply": True, "force": False})
+        self.assertEqual(captured_bodies[1], {"apply": True, "force": False})
+        self.assertEqual(captured_bodies[2], {"apply": True, "force": True})
+        self.assertEqual(captured_bodies[3], {"apply": False, "force": False})
+
+    def test_pool_shrink_cli(self) -> None:
+        captured: list[dict] = []
+
+        def handle_shrink(_p, body):
+            captured.append(dict(body or {}))
+            return (200, {
+                "ok": True,
+                "poolId": "full",
+                "summary": "工程池「full」缩容 2 个槽位，重置 1 个空闲 VHDX 子盘，释放约 320.50 GiB",
+                "shrunk": [{"slot": "s07", "branch": "trunk", "sizeBeforeGB": 80.5}],
+                "reset": [{"slot": "s02", "branch": "OSPub_S2", "sizeBeforeGB": 240.0, "sizeAfterGB": 0.05}],
+                "skipped": [{"slot": "s05", "branch": "trunk", "action": "shrink", "reason": "busy"}],
+            })
+
+        self.srv.route("POST", "/api/pools/full/shrink", handle_shrink)
+        rc, out, _ = _run_ctl([
+            "--data-dir", str(self.data_dir),
+            "pool", "shrink", "--pool", "full",
+            "--branch", "trunk",
+            "--default-keep", "1",
+            "--keep", "trunk=4",
+            "--keep", "feat=2",
+            "--reset-over-gb", "120",
+            "--dry-run",
+        ])
+        self.assertEqual(rc, launcher_ctl.EXIT_OK)
+        self.assertEqual(captured[0], {
+            "branch": "trunk",
+            "defaultKeep": 1,
+            "keepByBranch": {"trunk": 4, "feat": 2},
+            "resetOverGb": 120.0,
+            "dryRun": True,
+        })
+        self.assertIn("缩容 2 个槽位", out)
+        self.assertIn("shrink: s07", out)
+        self.assertIn("reset:  s02", out)
+        self.assertIn("skip:   s05", out)
 
     def test_vhdx_events_cli_filters_and_formats_table(self) -> None:
         self.srv.route("GET", "/api/vhdx/events", lambda path, _b: (200, {

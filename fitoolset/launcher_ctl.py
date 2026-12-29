@@ -2022,6 +2022,62 @@ def _cmd_vhdx_events(client: LauncherClient, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_pool_shrink(client: LauncherClient, args: argparse.Namespace) -> int:
+    pool_id = str(args.pool or "").strip()
+    if not pool_id:
+        raise CliError("请指定 --pool <poolId>", exit_code=EXIT_BAD_ARGS)
+    payload: dict[str, Any] = {}
+    if args.branch:
+        payload["branch"] = str(args.branch).strip()
+    if args.default_keep is not None:
+        if not (0 <= args.default_keep <= 99):
+            raise CliError("--default-keep 须为 0..99 的整数", exit_code=EXIT_BAD_ARGS)
+        payload["defaultKeep"] = int(args.default_keep)
+    if args.keep:
+        keep_map: dict[str, int] = {}
+        for item in args.keep:
+            raw = str(item or "").strip()
+            if "=" not in raw:
+                raise CliError(f"--keep 格式应为 branch=N：{raw}", exit_code=EXIT_BAD_ARGS)
+            br, val_s = raw.split("=", 1)
+            br = br.strip()
+            if not br:
+                raise CliError(f"--keep 缺少分支名：{raw}", exit_code=EXIT_BAD_ARGS)
+            try:
+                val = int(val_s.strip())
+            except ValueError as exc:
+                raise CliError(f"--keep 数量须为整数：{raw}", exit_code=EXIT_BAD_ARGS) from exc
+            if not (0 <= val <= 99):
+                raise CliError(f"--keep 数量须为 0..99：{raw}", exit_code=EXIT_BAD_ARGS)
+            keep_map[br] = val
+        payload["keepByBranch"] = keep_map
+    if args.reset_idle:
+        payload["resetIdle"] = True
+    if args.reset_over_gb is not None:
+        if args.reset_over_gb <= 0:
+            raise CliError("--reset-over-gb 须为正数", exit_code=EXIT_BAD_ARGS)
+        payload["resetOverGb"] = float(args.reset_over_gb)
+    if args.dry_run:
+        payload["dryRun"] = True
+    timeout = validate_positive_float(args.timeout, "--timeout")
+    route = f"/api/pools/{urllib.parse.quote(pool_id, safe='')}/shrink"
+    data = client.request("POST", route, payload, timeout=timeout)
+    if args.as_json:
+        _print_json({"ok": bool(data.get("ok", True)), **data})
+    else:
+        print(str(data.get("summary") or "完成"))
+        for item in data.get("shrunk") or []:
+            if isinstance(item, dict):
+                print(f"  shrink: {item.get('slot')} ({item.get('branch')}, {item.get('sizeBeforeGB') or '-'} GiB)")
+        for item in data.get("reset") or []:
+            if isinstance(item, dict):
+                print(f"  reset:  {item.get('slot')} ({item.get('branch')}, {item.get('sizeBeforeGB') or '-'} -> {item.get('sizeAfterGB') or '-'} GiB)")
+        for item in data.get("skipped") or []:
+            if isinstance(item, dict):
+                print(f"  skip:   {item.get('slot')} ({item.get('branch')}, {item.get('action')}/{item.get('reason')})")
+    return EXIT_OK if data.get("ok", True) else EXIT_FAIL
+
+
 def _cmd_tool_source_status(client: LauncherClient, args: argparse.Namespace) -> int:
     data = client.request("GET", "/api/tool-source", timeout=30.0)
     if args.as_json:
@@ -2030,17 +2086,29 @@ def _cmd_tool_source_status(client: LauncherClient, args: argparse.Namespace) ->
     else:
         src = data.get("source") if isinstance(data, dict) and isinstance(data.get("source"), dict) else {}
         tools = data.get("tools") if isinstance(data, dict) and isinstance(data.get("tools"), list) else []
+        builtin = data.get("builtinTools") if isinstance(data, dict) and isinstance(data.get("builtinTools"), list) else []
+        all_tools = [*builtin, *tools]
+        drifted = sum(1 for t in all_tools if isinstance(t, dict) and t.get("syncStatus") == "changed")
+        customized = sum(1 for t in all_tools if isinstance(t, dict) and t.get("syncStatus") == "customized")
         synced = bool(data.get("synced")) if isinstance(data, dict) else False
         print(f"url:     {src.get('url') or '-'}")
         print(f"root:    {data.get('root') or '-'}" if isinstance(data, dict) else "root:    -")
         print(f"synced:  {'yes' if synced else 'no'}")
         print(f"tools:   {len(tools)}")
+        if drifted:
+            print(f"drifted: {drifted}")
+        if customized:
+            print(f"custom:  {customized}")
     return EXIT_OK
 
 
 def _cmd_tool_source_sync(client: LauncherClient, args: argparse.Namespace) -> int:
     timeout = validate_positive_float(args.timeout, "--timeout")
-    data = client.request("POST", "/api/tool-source/sync", {}, timeout=timeout)
+    body = {
+        "apply": bool(getattr(args, "apply", True)),
+        "force": bool(getattr(args, "force", False)),
+    }
+    data = client.request("POST", "/api/tool-source/sync", body, timeout=timeout)
     if args.as_json:
         payload = {"ok": True, **(data if isinstance(data, dict) else {"data": data})}
         _print_json(payload)
@@ -2048,6 +2116,23 @@ def _cmd_tool_source_sync(client: LauncherClient, args: argparse.Namespace) -> i
         status = str(data.get("status") or "同步完成") if isinstance(data, dict) else "同步完成"
         tools = data.get("tools") if isinstance(data, dict) and isinstance(data.get("tools"), list) else []
         print(f"OK  {status} (tools={len(tools)})")
+        sync = data.get("sync") if isinstance(data, dict) and isinstance(data.get("sync"), dict) else {}
+        updated = sync.get("updated") or []
+        added = sync.get("added") or []
+        adopted = sync.get("adopted") or []
+        skipped = sync.get("skipped") or []
+        if updated:
+            print(f"updated: {', '.join(str(x) for x in updated)}")
+        if added:
+            print(f"added:   {', '.join(str(x) for x in added)}")
+        if adopted:
+            print(f"adopted: {', '.join(str(x) for x in adopted)}")
+        if skipped:
+            parts = [
+                f"{s.get('id')} ({s.get('reason')})" if isinstance(s, dict) else str(s)
+                for s in skipped
+            ]
+            print(f"skipped: {', '.join(parts)}")
     return EXIT_OK
 
 
@@ -2337,6 +2422,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_vhdx_events.add_argument("--q", default="", help="关键词模糊过滤")
     p_vhdx_events.set_defaults(handler=_cmd_vhdx_events)
 
+    # pool
+    p_pool = sub.add_parser("pool", help="工程池管理与弹性缩容维护")
+    _add_common_options(p_pool, is_subparser=True)
+    pool_sub = p_pool.add_subparsers(dest="pool_command", metavar="<action>")
+
+    p_pool_shrink = pool_sub.add_parser("shrink", help="按 [autoExpand] 默认保留数量缩容超限空闲自动扩容槽，并可选 Reset 空闲 VHDX 子盘")
+    _add_common_options(p_pool_shrink, is_subparser=True)
+    p_pool_shrink.add_argument("--pool", required=True, help="工程池 ID")
+    p_pool_shrink.add_argument("--branch", default="", help="仅处理指定分支")
+    p_pool_shrink.add_argument("--default-keep", dest="default_keep", type=int, default=None, help="覆盖默认保留数量（0..99）")
+    p_pool_shrink.add_argument("--keep", action="append", default=[], help="按分支覆盖保留数量，格式 branch=N（可重复）")
+    p_pool_shrink.add_argument("--reset-idle", dest="reset_idle", action="store_true", help="Reset 保留的空闲 VHDX 子盘")
+    p_pool_shrink.add_argument("--reset-over-gb", dest="reset_over_gb", type=float, default=None, help="仅 Reset 体积超过指定 GiB 的保留空闲 VHDX 子盘")
+    p_pool_shrink.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预览计划，不实际执行销毁或重置")
+    p_pool_shrink.add_argument("--timeout", type=float, default=1800.0, help="HTTP 超时秒数（默认 1800）")
+    p_pool_shrink.set_defaults(handler=_cmd_pool_shrink)
+
     # tool-source
     p_ts = sub.add_parser("tool-source", help="查询或同步外部工具源 git 仓库")
     _add_common_options(p_ts, is_subparser=True)
@@ -2349,6 +2451,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ts_sync = ts_sub.add_parser("sync", help="拉取并同步外部工具源 git 仓库到本地缓存")
     _add_common_options(p_ts_sync, is_subparser=True)
     p_ts_sync.add_argument("--timeout", type=float, default=120.0, help="HTTP 超时秒数（默认 120）")
+    p_ts_sync.add_argument("--force", action="store_true", default=False, help="强制用工具源覆盖已手工修改或未追踪基准的已导入工具")
+    p_ts_sync.add_argument("--no-apply", dest="apply", action="store_false", default=True, help="仅拉取 git 缓存，不自动更新 settings.json")
     p_ts_sync.set_defaults(handler=_cmd_tool_source_sync)
 
     # remotes

@@ -1135,11 +1135,12 @@ function hasSlotLimit(config) {
   return typeof config.maxSlots === "number" && config.maxSlots > 0;
 }
 var CONFIG_FILE = "pool.toml";
-var TOP_KEYS = /* @__PURE__ */ new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "variables"]);
+var TOP_KEYS = /* @__PURE__ */ new Set(["maxSlots", "defaultTtl", "svnRoot", "projects", "branches", "aliases", "tags", "patchRetentionDays", "storage", "vhdx", "autoExpand", "variables"]);
 var BRANCH_KEYS = /* @__PURE__ */ new Set(["pattern", "listFrom", "recentDays"]);
 var STORAGE_KEYS = /* @__PURE__ */ new Set(["roots", "minFreeGiB"]);
 var ROOT_KEYS = /* @__PURE__ */ new Set(["path", "minFreeGiB"]);
 var VHDX_KEYS = /* @__PURE__ */ new Set(["storeRoot", "storeRoots", "baseBlockSizeMB", "childBlockSizeMB", "defaultBaseSizeGB", "maintRoot"]);
+var AUTO_EXPAND_KEYS = /* @__PURE__ */ new Set(["maxPerBranch", "defaultKeep", "keepByBranch", "minBaseFreeGiB"]);
 var TTL_RE = /^(\d+)(m|h|d|w)$/;
 function isTtl(value) {
   return value === "forever" || TTL_RE.test(value) && Number(value.match(TTL_RE)[1]) > 0;
@@ -1250,6 +1251,7 @@ function parseConfig(text) {
   }
   const storage = parseStorage(table("storage", STORAGE_KEYS), fail, int);
   const vhdx = raw.vhdx !== void 0 ? parseVhdx(table("vhdx", VHDX_KEYS), fail, int, str) : void 0;
+  const autoExpand = raw.autoExpand !== void 0 ? parseAutoExpand(table("autoExpand", AUTO_EXPAND_KEYS), fail, int) : void 0;
   const variables = parseVariables(raw.variables, fail);
   return {
     maxSlots,
@@ -1262,6 +1264,7 @@ function parseConfig(text) {
     patchRetentionDays,
     storage,
     ...vhdx ? { vhdx } : {},
+    ...autoExpand ? { autoExpand } : {},
     variables
   };
 }
@@ -1319,6 +1322,34 @@ function parseVhdx(raw, fail, int, str) {
     maintRoot = normalizeVhdxDir(str("vhdx", "maintRoot", raw.maintRoot), "maintRoot", fail);
   }
   return { storeRoot, storeRoots: collected, baseBlockSizeMB, childBlockSizeMB, defaultBaseSizeGB, maintRoot };
+}
+function parseAutoExpand(raw, fail, int) {
+  let maxPerBranch = null;
+  if (raw.maxPerBranch !== void 0) {
+    const parsed = int("autoExpand", "maxPerBranch", raw.maxPerBranch, void 0, 0);
+    if (parsed > 99) fail("autoExpand", "maxPerBranch", "\u4E0D\u80FD\u8D85\u8FC7 99");
+    maxPerBranch = parsed > 0 ? parsed : null;
+  }
+  const defaultKeep = int("autoExpand", "defaultKeep", raw.defaultKeep, 1, 0);
+  if (defaultKeep > 99) fail("autoExpand", "defaultKeep", "\u4E0D\u80FD\u8D85\u8FC7 99");
+  const keepByBranch = {};
+  if (raw.keepByBranch !== void 0) {
+    const val = raw.keepByBranch;
+    if (!val || typeof val !== "object" || Array.isArray(val) || val instanceof Date) {
+      fail("autoExpand", "keepByBranch", "\u5E94\u4E3A\u8868\uFF08{ trunk = 4 }\uFF09");
+    }
+    for (const [branch2, count] of Object.entries(val)) {
+      if (!isBranchName(branch2)) fail("autoExpand", `keepByBranch.${branch2}`, `\u5206\u652F\u540D\u4E0D\u5408\u6CD5\uFF1A${branch2}`);
+      const n = typeof count === "bigint" ? Number(count) : count;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 99) {
+        fail("autoExpand", `keepByBranch.${branch2}`, "\u5E94\u4E3A 0..99 \u4E4B\u95F4\u7684\u6574\u6570");
+      }
+      keepByBranch[branch2] = n;
+    }
+  }
+  const minBaseFreeGiB = int("autoExpand", "minBaseFreeGiB", raw.minBaseFreeGiB, 100, 0);
+  if (minBaseFreeGiB > 1e4) fail("autoExpand", "minBaseFreeGiB", "\u5E94\u4E3A 0..10000 \u4E4B\u95F4\u7684\u6574\u6570");
+  return { maxPerBranch, defaultKeep, keepByBranch, minBaseFreeGiB };
 }
 function parseVariables(raw, fail) {
   if (raw === void 0) return {};
@@ -3816,6 +3847,7 @@ function poolView(pool, state) {
     tags: pool.config.tags,
     storage: pool.config.storage,
     vhdx: pool.config.vhdx ?? null,
+    autoExpand: pool.config.autoExpand ?? null,
     variables: { ...pool.config.variables },
     slots: viewSlots(pool, state),
     retired: viewRetired(state)

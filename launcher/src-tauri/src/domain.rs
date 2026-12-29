@@ -583,7 +583,7 @@ pub fn initialize(home: PathBuf, host: Arc<dyn HostSink>, toolset: PathBuf) -> R
     }
     Ok(state)
 }
-fn normalize_settings(value: &mut Value) {
+pub(crate) fn normalize_settings(value: &mut Value) {
     if value.is_object() && value["concurrency"].is_null() {
         value["concurrency"] = json!({});
     }
@@ -690,6 +690,15 @@ fn normalize_settings(value: &mut Value) {
                         else { map.insert("description".into(), json!(t)); }
                     }
                 }
+                if let Some(digest) = map.get("sourceDigest") {
+                    if digest.is_null() {
+                        map.remove("sourceDigest");
+                    } else if let Some(s) = digest.as_str() {
+                        let t = s.trim().to_ascii_lowercase();
+                        if t.is_empty() { map.remove("sourceDigest"); }
+                        else { map.insert("sourceDigest".into(), json!(t)); }
+                    }
+                }
                 map.remove("kinds");
                 map.remove("scope");
                 map.remove("target");
@@ -747,7 +756,7 @@ fn normalize_settings(value: &mut Value) {
     }
     // 旧设置没有更新渠道：补成构建时的渠道（dev/stable），本地构建为 local。
 }
-fn validate_settings(value: &Value) -> Result<(), String> {
+pub(crate) fn validate_settings(value: &Value) -> Result<(), String> {
     if !value["runtime"].is_object() || !value["appearance"].is_object() { return Err("设置结构不合法".into()); }
     if !value["launch"]["allowLinks"].is_boolean() { return Err("工程路径选项不合法".into()); }
     if !matches!(value["update"]["channel"].as_str(), Some("dev" | "stable" | "local")) {
@@ -844,6 +853,10 @@ fn validate_settings(value: &Value) -> Result<(), String> {
         if let Some(desc) = app.get("description").filter(|v| !v.is_null()) {
             let ok = desc.as_str().is_some_and(|s| s.chars().count() <= 500 && !s.chars().any(char::is_control));
             if !ok { return Err(format!("「{label}」的用途说明 description 须为不超过 500 字符且不含控制字符的文本")); }
+        }
+        if let Some(digest) = app.get("sourceDigest").filter(|v| !v.is_null()) {
+            let ok = digest.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_hexdigit()));
+            if !ok { return Err(format!("「{label}」的来源摘要 sourceDigest 不合法")); }
         }
         if let Some(cat) = app.get("category").filter(|v| !v.is_null()) {
             let ok = cat.as_str().is_some_and(|s| s.len() <= 32 && !s.chars().any(|c| c.is_control()));
@@ -1616,6 +1629,79 @@ fn pool_toml_tags(root: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PoolAutoExpandLimits {
+    pub max_slots: Option<usize>,
+    pub max_per_branch: Option<usize>,
+    pub default_keep: usize,
+    pub keep_by_branch: BTreeMap<String, usize>,
+    pub min_base_free_gib: u64,
+}
+
+impl Default for PoolAutoExpandLimits {
+    fn default() -> Self {
+        Self {
+            max_slots: None,
+            max_per_branch: None,
+            default_keep: 1,
+            keep_by_branch: BTreeMap::new(),
+            min_base_free_gib: 100,
+        }
+    }
+}
+
+impl PoolAutoExpandLimits {
+    pub fn keep_for_branch(&self, branch: &str) -> usize {
+        self.keep_by_branch.get(branch).copied().unwrap_or(self.default_keep)
+    }
+}
+
+/// 读取 `<root>/pool.toml` 的硬上限与 `[autoExpand]` 缩容水位配置；文件缺失或字段未填时使用安全缺省值。
+pub(crate) fn pool_toml_limits(root: &str) -> PoolAutoExpandLimits {
+    let mut out = PoolAutoExpandLimits::default();
+    if root.trim().is_empty() {
+        return out;
+    }
+    let Ok(text) = fs::read_to_string(Path::new(root).join("pool.toml")) else {
+        return out;
+    };
+    let Ok(table) = text.trim_start_matches('\u{feff}').parse::<toml::Table>() else {
+        return out;
+    };
+    if let Some(n) = table.get("maxSlots").and_then(toml::Value::as_integer) {
+        if (1..=99).contains(&n) {
+            out.max_slots = Some(n as usize);
+        }
+    }
+    if let Some(ae) = table.get("autoExpand").and_then(toml::Value::as_table) {
+        if let Some(n) = ae.get("maxPerBranch").and_then(toml::Value::as_integer) {
+            if (1..=99).contains(&n) {
+                out.max_per_branch = Some(n as usize);
+            }
+        }
+        if let Some(n) = ae.get("defaultKeep").and_then(toml::Value::as_integer) {
+            if (0..=99).contains(&n) {
+                out.default_keep = n as usize;
+            }
+        }
+        if let Some(kb) = ae.get("keepByBranch").and_then(toml::Value::as_table) {
+            for (branch, val) in kb {
+                if let Some(n) = val.as_integer() {
+                    if (0..=99).contains(&n) {
+                        out.keep_by_branch.insert(branch.clone(), n as usize);
+                    }
+                }
+            }
+        }
+        if let Some(n) = ae.get("minBaseFreeGiB").and_then(toml::Value::as_integer) {
+            if (0..=10000).contains(&n) {
+                out.min_base_free_gib = n as u64;
+            }
+        }
+    }
+    out
+}
+
 /// 推断工作副本类型标签（纯通用：仅依据 `pool.toml` tags 与池/卡名称提示，不做特定项目目录探测）。
 fn infer_workcopy_type(card: &Value, pool_tags: &[String]) -> &'static str {
     let lower_tags: Vec<String> = pool_tags.iter().map(|t| t.to_lowercase()).collect();
@@ -2089,6 +2175,7 @@ fn engine_catalog_specs() -> Vec<Value> {
         json!({"id":"claim","kind":"engine","label":"占位认领席位","category":"engine","summary":"为工作区登记通用占位描述（summary/detail/ref/owner/tone），支持防重占与 VCS 脏检查"}),
         json!({"id":"unclaim","kind":"engine","label":"释放席位占位","category":"engine","summary":"清除工作区当前占位描述（默认检查 VCS 干净，幂等释放）"}),
         json!({"id":"vhdx","kind":"engine","label":"管理差分 VHDX 子盘","category":"engine","summary":"查询池内 VHDX 母盘/子盘状态、秒级重置子盘回干净母盘、或审计子盘空间占用"}),
+        json!({"id":"pool-shrink","kind":"engine","label":"工程池缩容与子盘维护","category":"engine","summary":"按 pool.toml [autoExpand] 默认保留数量回收超限的空闲自动扩容槽位，并可选 Reset 保留的空闲 VHDX 子盘"}),
         json!({"id":"tool-source","kind":"engine","label":"外部工具源管理","category":"engine","summary":"查看或同步外部工具源 git 仓库到本地缓存（GET/POST /api/tool-source[/sync]）"}),
         json!({"id":"exec","kind":"engine","label":"作用域执行命令","category":"engine","summary":"CLI 包装：resolve → hold(PID+TTL) → 注入路径/版本环境变量执行命令 → finally unhold"}),
         json!({"id":"catalog","kind":"engine","label":"简要能力目录（L1）","category":"engine","summary":"列出引擎原语与允许外部调用的工具简要摘要，支持 ?q= 关键词筛选"}),
@@ -2281,14 +2368,44 @@ fn build_agent_describe(m: &Model, target_id: &str, project_id: Option<&str>) ->
             ],
             "errorCodes": ["INVALID_PARAMS", "NO_MATCHING_WORKSPACE", "WORKSPACE_UNMOUNTED", "REQUEST_REJECTED"]
         })),
+        "pool-shrink" => Some(json!({
+            "ok": true, "kind": "engine", "id": "pool-shrink", "label": "工程池缩容与子盘维护",
+            "summary": "按 pool.toml [autoExpand] 默认保留数量回收超限的空闲自动扩容槽位，并可选 Reset 保留的空闲 VHDX 子盘（POST /api/pools/{poolId}/shrink）。",
+            "preconditions": ["FiLauncher 正在运行", "仅回收空闲、无占用/无保护且非固定独占的自动扩容槽位"],
+            "http": {
+                "method": "POST",
+                "path": "/api/pools/{poolId}/shrink",
+                "bodySchema": {
+                    "branch": "string? (仅处理指定分支)",
+                    "defaultKeep": "uint32? (0..=99，覆盖 pool.toml defaultKeep)",
+                    "keepByBranch": "object? ({ branch: count }，覆盖 pool.toml keepByBranch)",
+                    "resetIdle": "bool? (默认 false，Reset 保留的空闲 VHDX 子盘)",
+                    "resetOverGb": "number? (可选 GiB 阈值，仅 Reset 超过该体积的保留空闲 VHDX 子盘)",
+                    "dryRun": "bool? (默认 false，仅预览计划)"
+                }
+            },
+            "cliExamples": [
+                "launcher-ctl pool shrink --pool full --dry-run --json",
+                "launcher-ctl pool shrink --pool full --reset-over-gb 120 --json"
+            ],
+            "errorCodes": ["INVALID_PARAMS", "POOL_NOT_FOUND", "REQUEST_REJECTED"]
+        })),
         "tool-source" => Some(json!({
             "ok": true, "kind": "engine", "id": "tool-source", "label": "外部工具源管理",
-            "summary": "查看或同步外部工具源 git 仓库到本地缓存（POST /api/tool-source/sync）。",
+            "summary": "查看或同步工具源到本地缓存，并自动更新未手工修改的已导入工具（POST /api/tool-source/sync）。",
             "preconditions": ["FiLauncher 正在运行"],
-            "http": {"method": "GET/POST", "path": "/api/tool-source[/sync]", "bodySchema": {}},
+            "http": {
+                "method": "GET/POST",
+                "path": "/api/tool-source[/sync]",
+                "bodySchema": {
+                    "apply": "boolean（默认 true，自动更新未手改的已导入工具并补齐缺失依赖）",
+                    "force": "boolean（默认 false，为 true 时同时覆盖已手改或未追踪基准的已导入工具）"
+                }
+            },
             "cliExamples": [
                 "launcher-ctl tool-source status --json",
-                "launcher-ctl tool-source sync --json"
+                "launcher-ctl tool-source sync --json",
+                "launcher-ctl tool-source sync --force --json"
             ],
             "errorCodes": ["INVALID_PARAMS", "REQUEST_REJECTED"]
         })),
@@ -2502,6 +2619,7 @@ struct ResolveQuery {
     auto_prepare: bool,
     auto_expand: bool,
     max_branch_slots: u32,
+    max_branch_slots_explicit: bool,
     hold: bool,
     all: bool,
     target_revision: Option<u64>,
@@ -2593,7 +2711,9 @@ fn parse_resolve_query(body: &Value) -> Result<ResolveQuery, String> {
     };
     let mode = parse_agent_mode(body.get("mode"))?;
     let auto_expand = opt_bool(body, "autoExpand")?;
-    let max_branch_slots = match opt_u64(body, "maxBranchSlots")? {
+    let raw_max_branch_slots = opt_u64(body, "maxBranchSlots")?;
+    let max_branch_slots_explicit = raw_max_branch_slots.is_some();
+    let max_branch_slots = match raw_max_branch_slots {
         None => DEFAULT_AUTO_EXPAND_MAX_BRANCH_SLOTS,
         Some(n) if n >= 1 && n <= MAX_AUTO_EXPAND_BRANCH_SLOTS as u64 => n as u32,
         Some(_) => return Err(format!("[INVALID_PARAMS] maxBranchSlots 须为 1..={MAX_AUTO_EXPAND_BRANCH_SLOTS} 之间的整数")),
@@ -2617,6 +2737,7 @@ fn parse_resolve_query(body: &Value) -> Result<ResolveQuery, String> {
         auto_prepare: opt_bool(body, "autoPrepare")?,
         auto_expand,
         max_branch_slots,
+        max_branch_slots_explicit,
         hold: opt_bool(body, "hold")?,
         all: opt_bool(body, "all")?,
         target_revision: opt_u64(body, "targetRevision")?,
@@ -2694,13 +2815,30 @@ fn resolve_pool_for_auto_expand(m: &Model, query: &ResolveQuery) -> Result<(Stri
     }
 }
 
+fn count_total_slots_in_pool(m: &Model, pool_root: &str) -> usize {
+    let p_key = root_key(pool_root);
+    let cards = m.projects.iter().filter(|p| {
+        is_pooled(p) && root_key(p["poolRoot"].as_str().unwrap_or("")) == p_key
+    }).count();
+    let slots = m.pool_views.get(&p_key)
+        .and_then(|res| res.as_ref().ok())
+        .map(|list| list.len())
+        .unwrap_or(0);
+    cards.max(slots)
+}
+
 fn count_branch_slots_in_pool(m: &Model, pool_root: &str, branch: &str) -> usize {
     let p_key = root_key(pool_root);
-    m.projects.iter().filter(|p| {
+    let cards = m.projects.iter().filter(|p| {
         is_pooled(p)
             && root_key(p["poolRoot"].as_str().unwrap_or("")) == p_key
             && p["branch"].as_str() == Some(branch)
-    }).count()
+    }).count();
+    let slots = m.pool_views.get(&p_key)
+        .and_then(|res| res.as_ref().ok())
+        .map(|list| list.iter().filter(|s| s.branch == branch).count())
+        .unwrap_or(0);
+    cards.max(slots)
 }
 
 fn auto_expand_branch_slug(branch: &str) -> String {
@@ -2751,11 +2889,24 @@ fn build_auto_expand_card(
     branch: &str,
     query: &ResolveQuery,
 ) -> Result<Value, String> {
+    let limits = pool_toml_limits(pool_root);
+    if let Some(max_total) = limits.max_slots {
+        let total_existing = count_total_slots_in_pool(m, pool_root);
+        if total_existing >= max_total {
+            return Err(format!(
+                "[SLOT_LIMIT_REACHED] 工程池「{pool_id}」已有 {total_existing} 个槽位，已达全池硬上限（maxSlots={max_total}）"
+            ));
+        }
+    }
+    let effective_branch_cap = match limits.max_per_branch {
+        Some(cfg_cap) if query.max_branch_slots_explicit => (query.max_branch_slots as usize).min(cfg_cap),
+        Some(cfg_cap) => cfg_cap,
+        None => query.max_branch_slots as usize,
+    };
     let existing = count_branch_slots_in_pool(m, pool_root, branch);
-    if existing >= query.max_branch_slots as usize {
+    if existing >= effective_branch_cap {
         return Err(format!(
-            "[SLOT_LIMIT_REACHED] 分支「{branch}」在工程池「{pool_id}」中已有 {existing} 个槽位，已达自动扩容上限（maxBranchSlots={}）",
-            query.max_branch_slots
+            "[SLOT_LIMIT_REACHED] 分支「{branch}」在工程池「{pool_id}」中已有 {existing} 个槽位，已达自动扩容上限（maxBranchSlots={effective_branch_cap}）"
         ));
     }
     let link_name = next_auto_expand_link_name(m, pool_root, branch);
@@ -3485,7 +3636,7 @@ pub fn sync_projects(settings: &Value, projects: &[Value]) -> Vec<Value> {
     next
 }
 
-fn sync_model(m: &mut Model) -> Vec<String> {
+pub(crate) fn sync_model(m: &mut Model) -> Vec<String> {
     m.projects = sync_projects(&m.settings, &m.projects);
     vec![]
 }
@@ -3684,6 +3835,11 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
     if let Some(rest) = route.strip_prefix("/api/pools/") {
         if let Some(id) = rest.strip_suffix("/slots-admin") {
             return crate::slots_admin::dispatch(state, method, id, body);
+        }
+        if method == "POST" {
+            if let Some(id) = rest.strip_suffix("/shrink") {
+                return crate::slots_admin::shrink_pool(state, id, body);
+            }
         }
         if method == "GET" {
             if let Some(id) = rest.strip_suffix("/slots") {
@@ -6292,5 +6448,47 @@ A       F:\\slots\\s03\\AppCore\\Bar.h\n";
         // 达到 maxBranchSlots=2 后拒绝扩容
         let limit_err = build_auto_expand_card(&m, "full", "D:/PoolFull", "trunk", &q_by_type).unwrap_err();
         assert!(limit_err.starts_with("[SLOT_LIMIT_REACHED]"), "{limit_err}");
+    }
+
+    #[test] fn pool_toml_limits_enforce_max_slots_and_max_per_branch() {
+        let pool_dir = std::env::temp_dir().join(format!("fi-pool-limits-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&pool_dir).unwrap();
+        fs::write(
+            pool_dir.join("pool.toml"),
+            "maxSlots = 3\n[autoExpand]\nmaxPerBranch = 2\ndefaultKeep = 1\nkeepByBranch = { trunk = 4 }\nminBaseFreeGiB = 120\n",
+        ).unwrap();
+        let pool_str = normalize_root(&pool_dir.to_string_lossy());
+        let limits = pool_toml_limits(&pool_str);
+        assert_eq!(limits.max_slots, Some(3));
+        assert_eq!(limits.max_per_branch, Some(2));
+        assert_eq!(limits.default_keep, 1);
+        assert_eq!(limits.keep_for_branch("trunk"), 4);
+        assert_eq!(limits.keep_for_branch("feat"), 1);
+        assert_eq!(limits.min_base_free_gib, 120);
+
+        let mut m = model(settings(json!([
+            {"id": "full", "label": "全量池", "root": pool_str}
+        ])));
+        m.projects = vec![
+            json!({"id": "c1", "origin": "pool", "poolId": "full", "poolRoot": pool_str, "branch": "trunk", "linkName": "trunk-auto-1"}),
+            json!({"id": "c2", "origin": "pool", "poolId": "full", "poolRoot": pool_str, "branch": "trunk", "linkName": "trunk-auto-2"}),
+        ];
+
+        // 调用方尝试把 maxBranchSlots 拉到 16，仍应被服务端 maxPerBranch=2 截断
+        let q_high = parse_resolve_query(&json!({
+            "poolId": "full", "branch": "trunk", "autoExpand": true, "maxBranchSlots": 16
+        })).unwrap();
+        let branch_err = build_auto_expand_card(&m, "full", &pool_str, "trunk", &q_high).unwrap_err();
+        assert!(branch_err.contains("maxBranchSlots=2"), "{branch_err}");
+
+        // 其他分支再加 1 个后，全池达到 maxSlots=3，继续扩新分支应被全池上限拦截
+        m.projects.push(json!({"id": "c3", "origin": "pool", "poolId": "full", "poolRoot": pool_str, "branch": "feat-a", "linkName": "feat-a-auto-1"}));
+        let q_other = parse_resolve_query(&json!({
+            "poolId": "full", "branch": "feat-b", "autoExpand": true
+        })).unwrap();
+        let total_err = build_auto_expand_card(&m, "full", &pool_str, "feat-b", &q_other).unwrap_err();
+        assert!(total_err.contains("maxSlots=3"), "{total_err}");
+
+        fs::remove_dir_all(&pool_dir).ok();
     }
 }
