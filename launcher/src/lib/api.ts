@@ -714,7 +714,25 @@ export type ToolSourceSyncSkipped = {id:string;label:string;reason:'customized'|
 export type ToolSourceSyncSummary = {updated:string[];added:string[];adopted:string[];skipped:ToolSourceSyncSkipped[]};
 export type ToolSourceSyncResult = {ok:boolean;status:string;builtinTools?:ScannedTool[];tools:ScannedTool[];sync?:ToolSourceSyncSummary;settingsChanged?:boolean};
 export type ToolSourceView = {source:{url:string;keyPath:string;username:string;hasPassword:boolean};root:string;synced:boolean;builtinTools?:ScannedTool[];tools:ScannedTool[]};
-export type Settings = {runtime:{python:string;node:string;toolsetRoot:string;poolEntry:string};pools:Pool[];sets:ProjectSet[];apps:Profile[];schedules?:Schedule[];concurrency?:Record<string,number>;appearance:{theme:string;closeToTray:boolean;notifications:boolean};occupancy:{graceMinutes:number};launch?:{allowLinks:boolean};logs?:LogsConfig;palette:{enabled:boolean;hotkey:string};toolSource?:ToolSource};
+export type SkillsConfig = {autoUpdate:boolean;targets:string[]};
+export type BundledSkillInfo = {name:string;description?:string;fileCount:number;sourceDigest:string};
+export type SkillIdeStatusKind = 'up-to-date'|'outdated'|'changed'|'legacy'|'missing'|'newer'|'disabled';
+export type SkillIdeStatus = {
+  id:string;label:string;skillsRoot:string;targetDir:string;
+  detected:boolean;enabled:boolean;installed:boolean;status:SkillIdeStatusKind;
+  installedVersion?:string|null;installedReleaseCode?:number|null;
+  managedBy?:string|null;updatedAt?:number|null;error?:string|null;
+};
+export type SkillsView = {
+  appVersion:string;releaseCode:number;flavor:string;autoUpdate:boolean;targets:string[];
+  sourceDir:string;sourceAvailable:boolean;skills:BundledSkillInfo[];
+  needsUpdate:boolean;outdatedCount:number;ides:SkillIdeStatus[];
+};
+export type SkillsSyncResult = {
+  ok:boolean;mode?:string;updated:string[];skipped?:string[];removed:string[];
+  errors:{ideId:string;message:string}[];view:SkillsView;
+};
+export type Settings = {runtime:{python:string;node:string;toolsetRoot:string;poolEntry:string};pools:Pool[];sets:ProjectSet[];apps:Profile[];schedules?:Schedule[];concurrency?:Record<string,number>;appearance:{theme:string;closeToTray:boolean;notifications:boolean};occupancy:{graceMinutes:number};launch?:{allowLinks:boolean};logs?:LogsConfig;palette:{enabled:boolean;hotkey:string};skills?:SkillsConfig;toolSource?:ToolSource};
 export const GRACE_LIMITS={min:1,max:1440,default:30} as const;
 /** 与原生侧 palette::DEFAULT_HOTKEY 一致。 */
 export const DEFAULT_HOTKEY='Alt+Shift+Space';
@@ -769,7 +787,26 @@ export const previewSettings:Settings={runtime:{python:'C:/Python313/python.exe'
   apps:['rider','cursor'].map(id=>({id,label:id==='rider'?'Rider':'Cursor',category:'general',command:`"C:/Apps/${id}/${id}.exe" {projectRoot}`,track:'',console:false,runMode:'detach',cwd:'{projectRoot}'})),
   sets:[{id:'set-a',label:'示例项目集 A',pools:['pool-a'],rules:[],buttons:['rider','cursor']},{id:'set-b',label:'示例项目集 B',pools:['pool-b'],rules:[{field:'name',op:'equals',value:'MyProject'}],buttons:['rider','cursor']}],
   schedules:[],concurrency:{'svn-io':3,build:1},
-  appearance:{theme:'system',closeToTray:true,notifications:true},occupancy:{graceMinutes:GRACE_LIMITS.default},launch:{allowLinks:false},logs:{...LOGS_DEFAULTS},palette:{enabled:true,hotkey:DEFAULT_HOTKEY}};
+  appearance:{theme:'system',closeToTray:true,notifications:true},occupancy:{graceMinutes:GRACE_LIMITS.default},launch:{allowLinks:false},logs:{...LOGS_DEFAULTS},palette:{enabled:true,hotkey:DEFAULT_HOTKEY},skills:{autoUpdate:true,targets:['with','antigravity','codebuddy','cursor','codex']}};
+export const previewSkills:SkillsView={
+  appVersion:'0.3.0',
+  releaseCode:0,
+  flavor:'stable',
+  autoUpdate:true,
+  targets:['with','antigravity','codebuddy','cursor','codex'],
+  sourceDir:'D:/workspace/FiLauncher/skills',
+  sourceAvailable:true,
+  skills:[{name:'filauncher',description:'通过 FiLauncher HTTP API 管理通用席位、工具调用与槽位租约',fileCount:2,sourceDigest:'sha256:preview'}],
+  needsUpdate:false,
+  outdatedCount:0,
+  ides:[
+    {id:'with',label:'With',skillsRoot:'C:\\Users\\demo\\.bg-agent\\config-with-app\\skills',targetDir:'C:\\Users\\demo\\.bg-agent\\config-with-app\\skills\\filauncher',detected:true,enabled:true,installed:true,status:'up-to-date',installedVersion:'0.3.0',installedReleaseCode:0,managedBy:'filauncher',updatedAt:1798539000},
+    {id:'antigravity',label:'Antigravity',skillsRoot:'C:\\Users\\demo\\.gemini\\config\\skills',targetDir:'C:\\Users\\demo\\.gemini\\config\\skills\\filauncher',detected:true,enabled:true,installed:true,status:'up-to-date',installedVersion:'0.3.0',installedReleaseCode:0,managedBy:'filauncher',updatedAt:1798539000},
+    {id:'codebuddy',label:'CodeBuddy',skillsRoot:'C:\\Users\\demo\\.codebuddy\\skills',targetDir:'C:\\Users\\demo\\.codebuddy\\skills\\filauncher',detected:true,enabled:true,installed:true,status:'up-to-date',installedVersion:'0.3.0',installedReleaseCode:0,managedBy:'filauncher',updatedAt:1798539000},
+    {id:'cursor',label:'Cursor',skillsRoot:'C:\\Users\\demo\\.cursor\\skills',targetDir:'C:\\Users\\demo\\.cursor\\skills\\filauncher',detected:true,enabled:true,installed:true,status:'up-to-date',installedVersion:'0.3.0',installedReleaseCode:0,managedBy:'filauncher',updatedAt:1798539000},
+    {id:'codex',label:'Codex',skillsRoot:'C:\\Users\\demo\\.codex\\skills',targetDir:'C:\\Users\\demo\\.codex\\skills\\filauncher',detected:true,enabled:true,installed:true,status:'up-to-date',installedVersion:'0.3.0',installedReleaseCode:0,managedBy:'filauncher',updatedAt:1798539000},
+  ],
+};
 export const previewToolSource:ToolSourceView={
   source:{url:'git@example.com:team/sample-tools.git',keyPath:'',username:'',hasPassword:false},
   root:'D:/workspace/FiLauncher/.cache/tool-source',
@@ -867,6 +904,7 @@ export async function api<T>(method:string,route:string,body?:unknown):Promise<T
   if(method==='POST'&&route==='/api/param-history') return {values:{},lastRun:{},lastRunByProject:{}} as T;
   if(method==='POST'&&route==='/api/param-options') return {options:[]} as T;
   if(method==='GET'&&route==='/api/deps') return structuredClone(previewDeps) as T;
+  if(method==='GET'&&route==='/api/skills') return structuredClone(previewSkills) as T;
   if(method==='GET'&&route==='/api/tool-source') return structuredClone(previewToolSource) as T;
 if(method==='GET'&&route==='/api/palette') return {...previewSettings.palette,active:null,error:'界面预览不注册全局快捷键',defaultHotkey:DEFAULT_HOTKEY} as T;
   throw new Error('这是界面预览，不会启动应用或修改真实工程；请在桌面版操作。');

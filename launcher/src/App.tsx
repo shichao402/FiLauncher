@@ -7,12 +7,13 @@ import {
   Braces, Check, CheckCircle2, ChevronDown, Clock, Copy, Cpu, Download,
   FileText, FolderKanban, FolderOpen, Gauge, GitBranch, Layers, Loader2,
   Pencil, Pin, Plus, RefreshCw, Route, Search, Server, ShieldCheck,
-  SlidersHorizontal, Trash2, Wrench, X, Zap,
+  SlidersHorizontal, Sparkles, Trash2, Wrench, X, Zap,
 } from 'lucide-react';
 import { Button } from './components/ui/button';
 import { Combobox } from './components/ui/combobox';
 import type { Pool } from './lib/api';
 import { VariablesSettings } from './VariablesSettings';
+import { SkillsSettings } from './SkillsSettings';
 
 import { SlotsAdmin } from './SlotsAdmin';
 import { VhdxTreeSettings } from './VhdxTreeSettings';
@@ -33,7 +34,7 @@ import {
   type HostedWebInfo, type KernelHealth, type KernelNode, type NodeCapabilities,
 } from './lib/nodes';
 
-import { active, api, appIssue, branchDirName, clampGrace, DEFAULT_HOTKEY, defaultSortDir, depCall, depProgress, depsCall, depsIssue, effectiveLinkName, effectiveRunMode, filterProjects, finishTask, formatBytes, GRACE_LIMITS, GROUP_KEYS, groupProjects, holdBadge, installableDeps, isChain, isGit, isInternal, isPinnedSlot, isProvider, isSelfManaged, LINK_NAME_ERROR, loadGroupKeys, loadSort, mutexKeys, mutexOverlaps, native, normalizeRoot, plainPath, placementText, previewUpdate, projectLabel, projectVcs, saveGroupKeys, saveSort, SORT_KEYS, sortProjects, taskFailedStepIndex, taskLockConflict, toolCategory, toolCategoryLabel, updateBusy, updateCall, updateSetChannel, updateSummary, validLinkName, watchTheme, type ConcurrencyView, type CopyReceipt, type Dep, type DepsView, type GroupKey, type PaletteStatus, type ParamHistory, type Placement, type PlacementResult, type Profile, type Project, type ProjectSort, type SchedulesView, type Settings, type SortKey, type Task, type ToolSourceSyncSummary, type UpdateCommand, type UpdateView } from './lib/api';
+import { active, api, appIssue, branchDirName, clampGrace, DEFAULT_HOTKEY, defaultSortDir, depCall, depProgress, depsCall, depsIssue, effectiveLinkName, effectiveRunMode, filterProjects, finishTask, formatBytes, GRACE_LIMITS, GROUP_KEYS, groupProjects, holdBadge, installableDeps, isChain, isGit, isInternal, isPinnedSlot, isProvider, isSelfManaged, LINK_NAME_ERROR, loadGroupKeys, loadSort, mutexKeys, mutexOverlaps, native, normalizeRoot, plainPath, placementText, previewUpdate, projectLabel, projectVcs, saveGroupKeys, saveSort, SORT_KEYS, sortProjects, taskFailedStepIndex, taskLockConflict, toolCategory, toolCategoryLabel, updateBusy, updateCall, updateSetChannel, updateSummary, validLinkName, watchTheme, type ConcurrencyView, type CopyReceipt, type Dep, type DepsView, type GroupKey, type PaletteStatus, type ParamHistory, type Placement, type PlacementResult, type Profile, type Project, type ProjectSort, type SchedulesView, type Settings, type SkillsSyncResult, type SkillsView, type SortKey, type Task, type ToolSourceSyncSummary, type UpdateCommand, type UpdateView } from './lib/api';
 import { DIR_ACTION, hotkeyFromEvent, hotkeyPreview, parseHotkeyText, recordUse } from './lib/palette';
 import { fetchParamHistory, hasInteractiveParams } from './lib/params';
 
@@ -78,6 +79,8 @@ export default function App() {
   const [update,setUpdate]=useState<UpdateView>(previewUpdate);
   const [schedulesView,setSchedulesView]=useState<SchedulesView|null>(null);
   const [concurrencyView,setConcurrencyView]=useState<ConcurrencyView|null>(null);
+  const [skillsView,setSkillsView]=useState<SkillsView|null>(null);
+  const [skillsBusy,setSkillsBusy]=useState(false);
   const [error,setError]=useState(''),[notice,setNotice]=useState(''),[noticeLogId,setNoticeLogId]=useState<string|null>(null),[adding,setAdding]=useState<AddCardInitial|null>(null),[taskPanel,setTaskPanel]=useState(false);
   const showNotice=useCallback((text:string,logId:string|null=null)=>{setNotice(text);setNoticeLogId(logId);},[]);
   const openLog=(logId?:string|null)=>{if(logId)setSelectedLogId(logId);setTaskPanel(false);setPage('logs');};
@@ -106,6 +109,7 @@ export default function App() {
     setDeps(null);
     setSchedulesView(null);
     setConcurrencyView(null);
+    setSkillsView(null);
     setEditProjectId(null);
     setEditFromHome(false);
     initialized.current=false;
@@ -194,10 +198,10 @@ export default function App() {
   const refresh=useCallback(async()=>{
     const current=activeNodeRef.current;
     if(isHttpNode(current)&&authRequired)return [];
-    const [p,s,t,d,sv,cv]=await Promise.all([api<Project[]>('GET','/api/projects'),api<Settings>('GET','/api/settings'),api<Task[]>('GET','/api/tasks'),api<DepsView>('GET','/api/deps'),api<SchedulesView>('GET','/api/schedules'),api<ConcurrencyView>('GET','/api/concurrency').catch(()=>null)]);
+    const [p,s,t,d,sv,cv,skv]=await Promise.all([api<Project[]>('GET','/api/projects'),api<Settings>('GET','/api/settings'),api<Task[]>('GET','/api/tasks'),api<DepsView>('GET','/api/deps'),api<SchedulesView>('GET','/api/schedules'),api<ConcurrencyView>('GET','/api/concurrency').catch(()=>null),api<SkillsView>('GET','/api/skills').catch(()=>null)]);
     if(activeNodeRef.current?.id!==current?.id)return p;
     projectsRef.current=p;
-    setProjects(p);setSettings(s);setTasks(t.sort((a,b)=>b.startedAt-a.startedAt));setDeps(d);setSchedulesView(sv);setConcurrencyView(cv);return p;
+    setProjects(p);setSettings(s);setTasks(t.sort((a,b)=>b.startedAt-a.startedAt));setDeps(d);setSchedulesView(sv);setConcurrencyView(cv);setSkillsView(skv);return p;
   },[authRequired]);
   const guard=async<T,>(operation:()=>Promise<T>):Promise<T|undefined>=>{setError('');try{return await operation()}catch(e){setError(String(e));}};
   const inspect=useCallback(async(id:string)=>{
@@ -256,6 +260,7 @@ export default function App() {
     if(isHttp&&activeNode&&!authRequired){
       off=subscribeKernelEvents(activeNode,ev=>{
         if(ev.event==='task-finished')onTaskFinished(ev.data as Task);
+        if(ev.event==='skills-updated'&&ev.data)setSkillsView(ev.data as SkillsView);
       },{
         onError:err=>{
           if(err instanceof KernelApiError&&(err.status===401||err.status===403)){
@@ -264,7 +269,10 @@ export default function App() {
         },
       });
     }else if(isLocalNative){
+      let offSkills:(()=>void)|undefined;
       void listen<Task>('task-finished',e=>onTaskFinished(e.payload)).then(unlisten=>{if(disposed)unlisten();else off=unlisten;});
+      void listen<SkillsView>('skills-updated',e=>setSkillsView(e.payload)).then(unlisten=>{if(disposed)unlisten();else offSkills=unlisten;});
+      return()=>{disposed=true;clearInterval(timer);window.removeEventListener('keydown',handler);off?.();offSkills?.();};
     }
     return()=>{disposed=true;clearInterval(timer);window.removeEventListener('keydown',handler);off?.();};
   },[activeNode,authRequired,checkHealth,isHttp,isLocalNative,nodeError,nodeVersion,refresh,refreshAll,inspect,showNotice]);
@@ -320,6 +328,52 @@ export default function App() {
   const removeApp=(id:string)=>guard(async()=>{await api('DELETE',`/api/settings/apps/${encodeURIComponent(id)}`);await refresh();setNotice('应用已删除，相关工程与项目集上的按钮已一并清理');return true;});
   const openPools=()=>{setEditProjectId(null);setEditFromHome(false);setSettingsSection('pools');setPage('settings');};
   const copy=async(text:string)=>guard(async()=>{await navigator.clipboard.writeText(text);setNotice('路径已复制');});
+  const refreshSkills=async()=>guard(async()=>{const next=await api<SkillsView>('GET','/api/skills');setSkillsView(next);return next;});
+  const syncSkills=async()=>{
+    if(skillsView&&skillsView.targets.length===0){
+      setEditProjectId(null);setEditFromHome(false);setSettingsSection('skills');setPage('settings');
+      showNotice('请先勾选需要同步 Skill 的 IDE');
+      return;
+    }
+    setSkillsBusy(true);
+    try{
+      await guard(async()=>{
+        const res=await api<SkillsSyncResult>('POST','/api/skills/sync',{mode:'manual'});
+        if(res.view)setSkillsView(res.view);
+        if(res.errors?.length){
+          setError(res.errors.map(e=>`${e.ideId}: ${e.message}`).join('；'));
+        }else{
+          const labels=res.updated.map(id=>res.view?.ides.find(i=>i.id===id)?.label??id);
+          showNotice(labels.length?`已更新 Skill v${res.view?.appVersion??''} 到：${labels.join('、')}`:'已同步内置 Skill');
+        }
+      });
+    }finally{
+      setSkillsBusy(false);
+    }
+  };
+  const saveSkillsConfig=async(patch:{autoUpdate?:boolean;targets?:string[]})=>{
+    setSkillsBusy(true);
+    try{
+      await guard(async()=>{
+        const res=await api<SkillsSyncResult>('PUT','/api/skills/config',patch);
+        if(res.view)setSkillsView(res.view);
+        const s=await api<Settings>('GET','/api/settings').catch(()=>null);
+        if(s)setSettings(s);
+        if(res.errors?.length){
+          setError(res.errors.map(e=>`${e.ideId}: ${e.message}`).join('；'));
+        }else{
+          const added=res.updated.map(id=>res.view?.ides.find(i=>i.id===id)?.label??id);
+          const removed=res.removed.map(id=>res.view?.ides.find(i=>i.id===id)?.label??id);
+          const parts:string[]=[];
+          if(added.length)parts.push(`已同步：${added.join('、')}`);
+          if(removed.length)parts.push(`已移除：${removed.join('、')}`);
+          showNotice(parts.length?parts.join('；'):'Skill 同步设置已保存');
+        }
+      });
+    }finally{
+      setSkillsBusy(false);
+    }
+  };
   const live=tasks.filter(active);
   const liveCaptured=live.filter(t=>Boolean(t.logId));
   const depsAction=(call:()=>Promise<DepsView>)=>guard(async()=>{setDeps(await call());const s=await api<Settings>('GET','/api/settings');setSettings(s);});
@@ -341,6 +395,7 @@ export default function App() {
       </div>
       <div className="header-actions">
         <NodeSwitcher activeNode={activeNode} health={kernelHealth} nodes={nodes} hostedWeb={hostedWeb} connected={Boolean(activeNode&&kernelHealth&&!authRequired&&!nodeError)} authRequired={authRequired} connectionError={nodeError} onSelectNode={n=>selectNode(n,true)} onSaveNodes={persistNodes} onHostedTokenSubmit={handleHostedTokenSubmit} onRefreshHealth={()=>void checkHealth()}/>
+        <Button size="sm" variant={skillsView?.needsUpdate?'default':'outline'} disabled={skillsBusy||(isHttp&&authRequired)} title={skillsView?.needsUpdate?`有 ${skillsView.outdatedCount} 个 IDE 的 Skill 需要更新，点击立即同步`:'将内置 Skill 同步更新到已勾选的 IDE'} onClick={()=>void syncSkills()}>{skillsBusy?<Loader2 size={14} className="spin"/>:<Sparkles size={14}/>}更新 Skill{skillsView&&skillsView.outdatedCount>0&&<span className="nav-count">{skillsView.outdatedCount}</span>}</Button>
         {page==='home'&&<Button size="sm" variant="default" onClick={()=>setAdding({})}><Plus size={15}/>添加工程卡</Button>}
       </div>
     </header>
@@ -387,6 +442,7 @@ export default function App() {
         onViewTask={id=>{const found=tasks.find(t=>t.id===id);if(found?.logId){openLog(found.logId);return;}setSelectedTask(id);setTaskPanel(true)}}
         update={update} onUpdate={(command:UpdateCommand)=>void guard(async()=>setUpdate(await updateCall(command)))}
         onChannel={(channel:'dev'|'stable')=>void guard(async()=>{const next=await updateSetChannel(channel);setUpdate(next);showNotice(`已切换到 ${channel} 渠道，请重新检查更新`);})}
+        skillsView={skillsView} skillsBusy={skillsBusy} onRefreshSkills={refreshSkills} onSyncSkills={syncSkills} onSaveSkillsConfig={saveSkillsConfig}
         activeNode={activeNode} kernelHealth={kernelHealth} capabilities={capabilities}/>}
     </main>}
     <footer><span className="connection"><i style={authRequired||nodeError?{background:'var(--warning)'}:undefined}/>{activeNode?`${nodeDisplayLabel(activeNode,kernelHealth,authRequired)}${authRequired?'':nodeError?' · 连接异常':kernelHealth?' 已连接':' · 连接中'}`:'浏览器视觉预览'}</span><button onClick={()=>setTaskPanel(true)}>{live.length?<><Loader2 size={14} className="spin"/>{live[0].branch} · {live[0].message}{live.length>1?`（共 ${live.length} 项）`:''}</>:<><CheckCircle2 size={14}/>查看最近任务</>}</button><span>{projects.length} 个工程</span></footer>
@@ -1169,8 +1225,8 @@ function settingsFingerprint(s: Settings): string {
   return stableJson(s);
 }
 
-function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onToolSourceSynced,onError,onNotice,projects,initialProjectId,onInitialProjectConsumed,onSaveProject,onRemoveProject,onAddProject,onCopy,fromHome,onBackToHome,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onToolSourceSynced?:(sync?:ToolSourceSyncSummary)=>Promise<Settings|undefined>;onError:(e:string)=>void;onNotice:(t:string)=>void;
-projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>void;onSaveProject:(p:Project,body:Record<string,unknown>)=>Promise<unknown>;onRemoveProject:(p:Project)=>Promise<unknown>;onAddProject:()=>void;onCopy:(text:string)=>void;fromHome?:boolean;onBackToHome?:()=>void;schedulesView:SchedulesView|null;concurrencyView:ConcurrencyView|null;onRunSchedule:(id:string)=>Promise<unknown>;onViewTask:(id:string)=>void;update:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void;activeNode:KernelNode|null;kernelHealth:KernelHealth|null;capabilities:NodeCapabilities}) {
+function SettingsPage({value,initialSection,deps,onDeps,onSave,onRemoveApp,onToolSourceSynced,onError,onNotice,projects,initialProjectId,onInitialProjectConsumed,onSaveProject,onRemoveProject,onAddProject,onCopy,fromHome,onBackToHome,schedulesView,concurrencyView,onRunSchedule,onViewTask,update,onUpdate,onChannel,skillsView,skillsBusy,onRefreshSkills,onSyncSkills,onSaveSkillsConfig,activeNode,kernelHealth,capabilities}:{value:Settings;initialSection:string;deps:DepsView|null;onDeps:(call:()=>Promise<DepsView>)=>Promise<unknown>;onSave:(s:Settings)=>Promise<unknown>;onRemoveApp:(id:string)=>Promise<unknown>;onToolSourceSynced?:(sync?:ToolSourceSyncSummary)=>Promise<Settings|undefined>;onError:(e:string)=>void;onNotice:(t:string)=>void;
+projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>void;onSaveProject:(p:Project,body:Record<string,unknown>)=>Promise<unknown>;onRemoveProject:(p:Project)=>Promise<unknown>;onAddProject:()=>void;onCopy:(text:string)=>void;fromHome?:boolean;onBackToHome?:()=>void;schedulesView:SchedulesView|null;concurrencyView:ConcurrencyView|null;onRunSchedule:(id:string)=>Promise<unknown>;onViewTask:(id:string)=>void;update:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void;skillsView:SkillsView|null;skillsBusy:boolean;onRefreshSkills:()=>Promise<unknown>;onSyncSkills:()=>Promise<unknown>;onSaveSkillsConfig:(patch:{autoUpdate?:boolean;targets?:string[]})=>Promise<unknown>;activeNode:KernelNode|null;kernelHealth:KernelHealth|null;capabilities:NodeCapabilities}) {
   const [draft,setDraft]=useState(()=>structuredClone(value)),[section,setSection]=useState(initialSection),[saved,setSaved]=useState(false),[saving,setSaving]=useState(false);
   const [grace,setGrace]=useState(()=>String(value.occupancy?.graceMinutes??GRACE_LIMITS.default));
   const [targetSetId,setTargetSetId]=useState<string|null>(null);
@@ -1200,12 +1256,13 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
       ...(capabilities.palette?[{id:'palette',label:'快速启动',icon:Zap}]:[]),
       {id:'service',label:httpMode?'节点与接口':'本机接口',icon:Server},
       {id:'appearance',label:'界面与托盘',icon:SlidersHorizontal},
+      {id:'skills',label:'Skill 同步',icon:Sparkles},
       ...(capabilities.updater?[{id:'update',label:'软件更新',icon:RefreshCw}]:[]),
     ]},
   ]);
   const allItems=navGroups.flatMap(g=>g.items);
-  // 工程卡片独立按单卡保存；软件更新与变量速查也不涉及设置：不显示“保存设置”。
-  const savable=section!=='update'&&section!=='projects'&&section!=='vars'&&section!=='vhdx';
+  // 工程卡片独立按单卡保存；软件更新、Skill 同步与变量速查也不涉及设置：不显示“保存设置”。
+  const savable=section!=='update'&&section!=='projects'&&section!=='vars'&&section!=='vhdx'&&section!=='skills';
   const workbenchSection=section==='projects'||section==='apps'||section==='sets'||section==='schedules'||section==='vhdx';
   const draftWithGrace=useMemo(()=>({...draft,occupancy:{...draft.occupancy,graceMinutes:clampGrace(grace)}}),[draft,grace]);
   const isDirty=useMemo(()=>settingsFingerprint(draftWithGrace)!==settingsFingerprint(value),[draftWithGrace,value]);
@@ -1274,7 +1331,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
     return fresh;
   },[onToolSourceSynced]);
 
-  const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='vhdx'?'以树状拓扑直观管理工程池的 VHDX 隐藏母盘、分支派生路由规则与子盘生命周期；修改即时写入 pool.toml 与母盘清单。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
+  const intro=section==='projects'?'统一管理池化与直连工程卡片的显示名称、入口目录、默认按钮、标签、备注与槽位策略。':section==='pools'?'登记工程池目录并管理池内槽位。':section==='vhdx'?'以树状拓扑直观管理工程池的 VHDX 隐藏母盘、分支派生路由规则与子盘生命周期；修改即时写入 pool.toml 与母盘清单。':section==='schedules'?'定时触发器：按设定时间对指定项目集（或独立模式）触发工具或工具链。':section==='concurrency'?'集中配置本机各资源类的跨工程最大并发数；满额任务自动排队等待并支持随时取消。':section==='logs'?'设置命令行工具日志的集中落地目录、保留天数、容量配额与单文件上限。':section==='apps'?'统一管理已配置工具、声明式工具链、参数提供器，以及内置与外部 Git 工具源。':section==='skills'?'将 FiLauncher 内置 Skill 同步到各 IDE 的用户级目录；勾选即安装，取消勾选即整目录删除。':section==='update'?'检查、下载并安装 FiLauncher 新版本。':section==='sets'?'把工程和工程池组织成集合，统一挂接可用工具与子仓库探针。':section==='palette'?'全局快捷键呼出，输入分支和应用快速打开。':section==='vars'?'启动命令可用变量一览，按当前工程预览实际值并测试替换结果。':section==='paths'?'池化工程默认走物理槽位路径，避开链接入口导致的引擎资源加载失败。':'设置应用入口和工程操作。';
 
   return <div className="settings-layout">
     <nav className="settings-nav" aria-label="设置分类">
@@ -1318,6 +1375,7 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
             <div className="settings-card"><h2>自动收工做什么</h2><p>只解除 Launcher 自己建立的保护和租约，不关闭应用，也不动其他工具的租约。有 Launcher 保护的工程在既无任务也无观测占用时才开始累计空闲，超过宽限期自动收工；定时自动派发也会跳过当前被观测为活跃的工程。FiLauncher 未运行时不会收工；再次启动后先重新观测进程与窗口，遗留的 Launcher 保护会被接管并从头计时。</p></div>
             <div className="info-box">同一个 Rider 窗口切到别的工程时，按主窗口标题里的工程路径或 IDE 最近打开工程记录实时判定，原工程会随即灭灯。</div></>}
           {section==='vars'&&<VariablesSettings settings={value} projects={projects} deps={deps}/>}
+          {section==='skills'&&<SkillsSettings view={skillsView} busy={skillsBusy} onRefresh={onRefreshSkills} onSyncAll={onSyncSkills} onSaveConfig={onSaveSkillsConfig} onCopy={onCopy}/>}
           {section==='update'&&(capabilities.updater?<UpdateSection view={update} onUpdate={onUpdate} onChannel={onChannel}/>:<div className="info-box">当前连接的是无头/远程服务节点，不提供桌面端 Relkit 自动更新。</div>)}
           {section==='paths'&&<><Field label="允许使用链接入口打开工程" hint="默认关闭：打开应用和目录时改用池槽位的物理路径。自研引擎会把资源路径的物理真实路径与传入路径逐字比对，链接入口与物理槽位前缀不同，会把配置表判成不存在并导致编辑器崩溃。仅在确认需要稳定入口时勾选。"><span className="check-row"><input type="checkbox" checked={draft.launch?.allowLinks??false} onChange={e=>setDraft({...draft,launch:{allowLinks:e.target.checked}})}/>勾选后 {'{projectRoot}'} 和工作目录恢复用稳定分支入口</span></Field>
             <div className="settings-card"><h2>默认行为</h2><p>池化工程默认使用当前槽位的物理路径打开（从池状态实时取得，不写死槽位编号），这样传入引擎的路径与物理真实路径一致。实时占用观测仍同时核对入口与物理路径，收工和 cmake 生成本就走物理路径，不受影响。本地 / Git 工程是普通目录、不经过池，行为不变。</p></div>

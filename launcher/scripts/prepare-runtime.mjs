@@ -17,6 +17,12 @@ fs.cpSync(path.join(root, 'fitoolset'), path.join(dest, 'fitoolset'), {
 fs.cpSync(path.join(root, 'builtin-tools'), path.join(dest, 'builtin-tools'), {
   recursive: true,
 });
+if (fs.existsSync(path.join(root, 'skills'))) {
+  fs.cpSync(path.join(root, 'skills'), path.join(dest, 'skills'), {
+    recursive: true,
+    filter: p => !p.includes('__pycache__'),
+  });
+}
 fs.mkdirSync(path.join(dest, 'scripts'), { recursive: true });
 fs.copyFileSync(path.join(root, 'scripts/prepare-python.py'), path.join(dest, 'scripts/prepare-python.py'));
 

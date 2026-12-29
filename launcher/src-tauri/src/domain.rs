@@ -431,6 +431,7 @@ impl Model {
 }
 pub struct State {
     pub home: PathBuf,
+    pub toolset: PathBuf,
     pub host: Arc<dyn HostSink>,
     pub model: Mutex<Model>,
     pub gate: crate::concurrency::ConcurrencyGate,
@@ -525,6 +526,7 @@ pub fn defaults(toolset: &Path) -> Value {
         "launch":{"allowLinks":false},
         "logs":crate::logs::defaults(),
         "palette":{"enabled":true,"hotkey":default_palette_hotkey()},
+        "skills":crate::skills::defaults(),
         "update":{"channel":default_update_channel()}
     })
 }
@@ -575,7 +577,7 @@ pub fn initialize(home: PathBuf, host: Arc<dyn HostSink>, toolset: PathBuf) -> R
         Ok(value) if value.is_object() => normalize_param_history(value),
         _ => json!({"values":{},"lastRun":{}}),
     };
-    let state = Arc::new(State { home, host, model: Mutex::new(Model { settings, projects, tasks, canceled:vec![], deps:Default::default(), sessions, schedules, param_history, pool_views:HashMap::new(), dirty_cache:HashMap::new(), update_handoff:false }), gate: crate::concurrency::ConcurrencyGate::default() });
+    let state = Arc::new(State { home, toolset, host, model: Mutex::new(Model { settings, projects, tasks, canceled:vec![], deps:Default::default(), sessions, schedules, param_history, pool_views:HashMap::new(), dirty_cache:HashMap::new(), update_handoff:false }), gate: crate::concurrency::ConcurrencyGate::default() });
     {
         let model = state.model.lock().map_err(|_| "状态锁异常")?;
         persist(&state, &model)?;
@@ -753,6 +755,7 @@ pub(crate) fn normalize_settings(value: &mut Value) {
         }
         crate::logs::normalize(&mut value["logs"]);
         normalize_palette_setting(&mut value["palette"]);
+        crate::skills::normalize(&mut value["skills"]);
     }
     // 旧设置没有更新渠道：补成构建时的渠道（dev/stable），本地构建为 local。
 }
@@ -772,6 +775,7 @@ pub(crate) fn validate_settings(value: &Value) -> Result<(), String> {
         crate::concurrency::validate_map(conc)?;
     }
     validate_palette_setting(&value["palette"])?;
+    crate::skills::validate(&value["skills"])?;
     let pools = value["pools"].as_array().ok_or("缺少工程池")?;
     let (mut pool_ids, mut roots) = (vec![], vec![]);
     for pool in pools {
@@ -3782,12 +3786,18 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
     }
     let handled = crate::tool_source::dispatch(state, method, route, body.clone())?;
     if !handled.is_null() { return Ok(handled); }
+    let handled_skills = crate::skills::dispatch(state, method, route_path, body.clone())?;
+    if !handled_skills.is_null() { return Ok(handled_skills); }
     if route == "/api/show" && method == "POST" { show(state); return Ok(json!({"ok":true})); }
     if route == "/api/settings" {
         if method=="GET" { return Ok(state.model.lock().map_err(|_|"状态锁异常")?.settings.clone()); }
         if method=="PUT" {
             let mut body=body; normalize_settings(&mut body); validate_settings(&body)?;
-            let previous=state.model.lock().map_err(|_|"状态锁异常")?.settings["palette"].clone();
+            let (previous, prev_skill_targets) = {
+                let m = state.model.lock().map_err(|_|"状态锁异常")?;
+                (m.settings["palette"].clone(), crate::skills::target_ids(&m.settings))
+            };
+            let next_skill_targets = crate::skills::target_ids(&body);
             // 注册快捷键要回到主线程执行，这里不能持有状态锁：主线程上的其他命令也要拿这把锁，会互等。
             state.host.palette_on_save(&previous,&body["palette"])?;
             let mut m=state.model.lock().map_err(|_|"状态锁异常")?;
@@ -3801,6 +3811,7 @@ pub fn dispatch(state: &Shared, method: &str, route: &str, body: Value, source: 
             drop(m);
             state.gate.notify_limits_changed();
             crate::deps::start_check(state);
+            crate::skills::reconcile_target_diff(state, &prev_skill_targets, &next_skill_targets);
             return Ok(json!({"ok":true,"problems":problems}));
         }
     }
