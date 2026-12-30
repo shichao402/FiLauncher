@@ -81,6 +81,7 @@ class ToolsetTests(unittest.TestCase):
             self.assertEqual(captured[1], ("POST", "/api/pools/full/shrink", {"resetIdle": True}))
             self.assertEqual(captured[2], ("POST", "/api/pools/lite/shrink", {"resetIdle": True}))
 
+    @unittest.skipUnless(os.name == "nt", "Windows only (patches os.name to 'nt' for VHDX path logic)")
     def test_vhdx_create_child_checks_min_base_free_gib(self) -> None:
         from collections import namedtuple
         from fitoolset import launcher

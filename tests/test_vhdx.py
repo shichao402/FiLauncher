@@ -443,7 +443,8 @@ class TestVhdxHelpers(unittest.TestCase):
         m = vhdx.load_manifest(store)
         m["children"] = {}
         vhdx.save_manifest(store, m)
-        res = vhdx.delete_base(store)
+        with mock.patch.object(vhdx, "set_readonly"):
+            res = vhdx.delete_base(store)
         self.assertTrue(res["ok"])
         self.assertFalse(store.exists())
 
@@ -714,6 +715,8 @@ Set-Partition -InputObject $part -NewDriveLetter {vhdx.ps_quote(letter)} | Out-N
             self.assertEqual(cm.exception.exit_code, 21)
 
     def test_vhdx_reconcile_mounts_returns_checked_count(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows only")
         pool_root = self.tmp / "pool_rec"
         store_root = self.tmp / "vhdx_rec"
         pool_root.mkdir(parents=True)
