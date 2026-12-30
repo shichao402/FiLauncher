@@ -1466,6 +1466,26 @@ def _cmd_exec(client: LauncherClient, args: argparse.Namespace) -> int:
                 pass
 
 
+def _parse_svn_changelist_header(trimmed: str) -> str | None:
+    """Match `svn status -q` changelist header across locales (e.g. Changelist / 修改列表 / 变更列表)."""
+    if not trimmed.startswith("--- "):
+        return None
+    rest = trimmed[4:]
+    if not (rest.endswith(":") or rest.endswith("：")):
+        return None
+    without_colon = rest[:-1]
+    if not without_colon.endswith("'"):
+        return None
+    without_closing_quote = without_colon[:-1]
+    open_quote = without_closing_quote.find("'")
+    if open_quote < 0:
+        return None
+    label = without_closing_quote[:open_quote].strip()
+    if not label:
+        return None
+    return without_closing_quote[open_quote + 1 :].strip()
+
+
 def parse_svn_dirty_lines(stdout: str) -> list[str]:
     """Parse `svn status -q` output, ignoring `ignore` / `ignore-on-commit` changelists."""
     lines: list[str] = []
@@ -1474,9 +1494,9 @@ def parse_svn_dirty_lines(stdout: str) -> list[str]:
         trimmed = raw.strip()
         if not trimmed:
             continue
-        if trimmed.startswith("--- Changelist '"):
-            name = trimmed[len("--- Changelist '"):].split("'", 1)[0].strip().lower()
-            in_ignored_changelist = name in ("ignore", "ignore-on-commit")
+        header_name = _parse_svn_changelist_header(trimmed)
+        if header_name is not None:
+            in_ignored_changelist = header_name.lower() in ("ignore", "ignore-on-commit")
             continue
         if in_ignored_changelist:
             continue
@@ -1497,6 +1517,7 @@ def _check_workspace_dirty(physical_path: str, timeout: float = 30.0) -> tuple[b
                 timeout=timeout,
                 encoding="utf-8",
                 errors="replace",
+                env={**os.environ, "LC_ALL": "C", "LANG": "C", "LANGUAGE": "en"},
             )
         except (FileNotFoundError, subprocess.TimeoutExpired):
             return None, []

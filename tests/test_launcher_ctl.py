@@ -844,6 +844,68 @@ class LauncherCtlTests(unittest.TestCase):
             "A       AppCore/Bar.h",
         ])
 
+        localized = "\n".join([
+            "M       AppCore/Foo.cpp",
+            "--- 修改列表 'ignore':",
+            "M       Project/Assets/Plugins/X86_64/GameCore.stable",
+            "--- 修改列表 'IGNORE-ON-COMMIT':",
+            "M       local.ini",
+            "--- 修改列表 'wip':",
+            "A       AppCore/Bar.h",
+        ])
+        self.assertEqual(launcher_ctl.parse_svn_dirty_lines(localized), [
+            "M       AppCore/Foo.cpp",
+            "A       AppCore/Bar.h",
+        ])
+        self.assertEqual(launcher_ctl.parse_svn_dirty_lines("--- 修改列表 'ignore'：\nM       foo/GameCore.stable\n"), [])
+        self.assertEqual(launcher_ctl.parse_svn_dirty_lines("--- 修改列表 'ignore':\nM       foo/GameCore.stable\n"), [])
+
+    def test_status_dirty_xml_and_story_seat_localized_changelists(self) -> None:
+        import importlib.util
+        import subprocess
+        from unittest import mock
+        from fitoolset import launcher as launcher_mod
+
+        xml_only_ignored = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<status>"
+            '<target path="wc"></target>'
+            '<changelist name="ignore"><entry path="GameCore.stable"><wc-status item="modified" props="normal"/></entry></changelist>'
+            '<changelist name="IGNORE-ON-COMMIT"><entry path="local.ini"><wc-status item="modified" props="normal"/></entry></changelist>'
+            "</status>"
+        )
+        xml_with_wip = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<status>"
+            '<target path="wc"></target>'
+            '<changelist name="ignore"><entry path="GameCore.stable"><wc-status item="modified" props="normal"/></entry></changelist>'
+            '<changelist name="wip"><entry path="Foo.cpp"><wc-status item="modified" props="normal"/></entry></changelist>'
+            "</status>"
+        )
+        xml_with_target = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<status>"
+            '<target path="wc"><entry path="Bar.h"><wc-status item="added" props="none"/></entry></target>'
+            "</status>"
+        )
+        with mock.patch.object(launcher_mod, "run", return_value=subprocess.CompletedProcess([], 0, xml_only_ignored, "")):
+            self.assertFalse(launcher_mod.status_dirty(mock.MagicMock(), Path("wc")))
+        with mock.patch.object(launcher_mod, "run", return_value=subprocess.CompletedProcess([], 0, xml_with_wip, "")):
+            self.assertTrue(launcher_mod.status_dirty(mock.MagicMock(), Path("wc")))
+        with mock.patch.object(launcher_mod, "run", return_value=subprocess.CompletedProcess([], 0, xml_with_target, "")):
+            self.assertTrue(launcher_mod.status_dirty(mock.MagicMock(), Path("wc")))
+
+        story_seat_path = Path(__file__).resolve().parents[1] / "skills" / "filauncher" / "scripts" / "story_seat.py"
+        spec = importlib.util.spec_from_file_location("story_seat_test_mod", story_seat_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod._parse_svn_dirty_lines("--- 修改列表 'ignore':\nM       GameCore.stable\n"), [])
+        self.assertEqual(
+            mod._parse_svn_dirty_lines("--- 修改列表 'ignore':\nM       GameCore.stable\n--- 修改列表 'wip':\nM       Foo.cpp\n"),
+            ["M       Foo.cpp"],
+        )
+
     def test_vhdx_status_reset_and_audit(self) -> None:
         resolve_resp = {
             "ok": True,

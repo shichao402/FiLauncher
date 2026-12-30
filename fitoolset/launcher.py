@@ -1660,7 +1660,12 @@ def status_dirty(ctx: ToolContext, physical: Path) -> bool | None:
     """Only inspect versioned changes, not ignored caches, external working copies or unversioned files."""
     try:
         result = run(ctx, ["svn", "--non-interactive", "status", "--xml", "--quiet", "--ignore-externals", str(physical)], capture=True)
-        statuses = ET.fromstring(result.stdout).iter("wc-status")
+        root = ET.fromstring(result.stdout)
+        statuses = []
+        for child in root:
+            if child.tag == "changelist" and (child.get("name") or "").strip().lower() in {"ignore", "ignore-on-commit"}:
+                continue
+            statuses.extend(child.iter("wc-status"))
         return any(s.get("item") in {"modified", "added", "deleted", "replaced", "missing", "conflicted", "obstructed"}
                    or s.get("props") in {"modified", "conflicted"} or s.get("tree-conflicted") == "true" for s in statuses)
     except (ToolError, OSError, ET.ParseError):

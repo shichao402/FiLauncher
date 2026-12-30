@@ -3429,6 +3429,20 @@ pub fn normalize_claim_value(raw: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
+/// 识别 `svn status -q` 输出中的 changelist 分组头（兼容英文及中/日/德等本地化输出），
+/// 如 `--- Changelist 'ignore':`、`--- 修改列表 'ignore':`、`--- 变更列表 'ignore':`。
+fn parse_svn_changelist_header(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("--- ")?;
+    let without_colon = rest.strip_suffix(':').or_else(|| rest.strip_suffix('：'))?;
+    let without_closing_quote = without_colon.strip_suffix('\'')?;
+    let open_quote = without_closing_quote.find('\'')?;
+    let label = without_closing_quote[..open_quote].trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some(without_closing_quote[open_quote + 1..].trim())
+}
+
 /// 解析 `svn status -q` 输出，忽略 `ignore` / `ignore-on-commit` changelist 区块中的条目。
 pub fn parse_svn_dirty_lines(stdout: &str) -> Vec<String> {
     let mut lines = Vec::new();
@@ -3438,8 +3452,7 @@ pub fn parse_svn_dirty_lines(stdout: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("--- Changelist '") {
-            let name = rest.split('\'').next().unwrap_or("").trim();
+        if let Some(name) = parse_svn_changelist_header(trimmed) {
             in_ignored_changelist = name.eq_ignore_ascii_case("ignore")
                 || name.eq_ignore_ascii_case("ignore-on-commit");
             continue;
@@ -3476,6 +3489,7 @@ fn check_workspace_vcs_dirty(physical_path: &str, svn_bin: &str, git_bin: &str) 
     }
     if dir.join(".svn").is_dir() {
         let mut cmd = std::process::Command::new(svn_bin);
+        cmd.env("LC_ALL", "C").env("LANG", "C").env("LANGUAGE", "en");
         cmd.args(["status", "-q", trimmed]);
         match crate::deps::run(cmd, std::time::Duration::from_secs(30), &|| false, &mut || {}) {
             Ok(done) if done.success => {
@@ -6433,6 +6447,27 @@ A       F:\\slots\\s03\\AppCore\\Bar.h\n";
         ]);
         let only_ignored = "\n--- Changelist 'ignore':\nM       foo/AppCore.stable\n";
         assert!(parse_svn_dirty_lines(only_ignored).is_empty());
+
+        let localized = "\n\
+M       F:\\slots\\s05\\AppCore\\Foo.cpp\n\
+\n\
+--- 修改列表 'ignore':\n\
+M       F:\\slots\\s05\\Project\\Assets\\Plugins\\X86_64\\GameCore.stable\n\
+\n\
+--- 修改列表 'IGNORE-ON-COMMIT':\n\
+M       F:\\slots\\s05\\Local.cfg\n\
+\n\
+--- 修改列表 'feature-work':\n\
+A       F:\\slots\\s05\\AppCore\\Bar.h\n";
+        assert_eq!(parse_svn_dirty_lines(localized), vec![
+            "M       F:\\slots\\s05\\AppCore\\Foo.cpp",
+            "A       F:\\slots\\s05\\AppCore\\Bar.h",
+        ]);
+
+        let localized_full_colon = "\n--- 修改列表 'ignore'：\nM       foo/GameCore.stable\n";
+        assert!(parse_svn_dirty_lines(localized_full_colon).is_empty());
+        let localized_only_ignored = "\n--- 修改列表 'ignore':\nM       foo/GameCore.stable\n";
+        assert!(parse_svn_dirty_lines(localized_only_ignored).is_empty());
     }
 
     #[test] fn seat_claim_lifecycle_resolve_and_sync() {
