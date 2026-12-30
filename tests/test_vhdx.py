@@ -495,6 +495,7 @@ class TestVhdxHelpers(unittest.TestCase):
             with (
                 mock.patch.object(launcher, "_check_dir_occupants", return_value=[]),
                 mock.patch.object(launcher, "_estimate_dir_bytes", return_value=1024),
+                mock.patch.object(launcher.shutil, "disk_usage", return_value=mock.Mock(free=200 * (1024 ** 3))),
                 mock.patch.object(launcher, "pool_call"),
                 mock.patch.object(launcher, "pool_run") as m_pool_run,
                 mock.patch.object(vhdx, "detach_child_to_physical", return_value={"ok": True, "elapsedSec": 1.2}) as m_det,

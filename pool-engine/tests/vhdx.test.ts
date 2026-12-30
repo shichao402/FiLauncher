@@ -248,6 +248,8 @@ describe('vhdx placement and volume system root protection', () => {
     writeFileSync(path.join(rb, 'marker'), 'keep', 'utf8');
 
     const xml = `<?xml version="1.0"?><status><target path="${wc}"><entry path="${svi}"><wc-status item="unversioned" props="none"/></entry><entry path="${rb}"><wc-status item="unversioned" props="none"/></entry></target></status>`;
+    const { parseStatusItems } = await import('../shared/svn-status');
+    const statusSpy = vi.spyOn(svnMod, 'svnStatusItems').mockResolvedValue(parseStatusItems(xml));
     const spy = vi.spyOn(svnMod, 'svn').mockImplementation(async (_ctx, args, options) => {
       if (args[0] === 'status') {
         options?.onLine?.(xml);
@@ -264,11 +266,13 @@ describe('vhdx placement and volume system root protection', () => {
         { directories: [], patterns: [], preserveDirectories: [] },
         new Date('2026-12-25T00:00:00Z'),
       );
+      expect(statusSpy).toHaveBeenCalled();
       expect(note).toBe('');
       expect(existsSync(svi)).toBe(true);
       expect(existsSync(rb)).toBe(true);
       expect(spy.mock.calls.some((c) => c[1][0] === 'revert')).toBe(false);
     } finally {
+      statusSpy.mockRestore();
       spy.mockRestore();
       rmSync(base, { recursive: true, force: true });
     }
