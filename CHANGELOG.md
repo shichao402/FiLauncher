@@ -1,5 +1,12 @@
 # FiLauncher Changelog
 
+## 0.4.0
+
+- 新增 VHDX 槽位元信息透出、`launcher-ctl vhdx`（`status` / `audit` / `reset` / `events`）全链路事件审计日志与自身锁豁免，支持 `resolve` 按需自动扩容 VHDX 子盘及 `[autoExpand]` 弹性缩容工具 `pool-shrink`。
+- 新增 `resolve` 与 `launcher-ctl` 版本号（`revision`）透出、`--target-revision` 按最接近版本选槽、池槽 `unhold/reconcile` 同步刷新 SVN `revision`，以及 `launcher-ctl tool-source status/sync` 与工具源摘要自动同步（移除内置 `rider-config`）。
+- 标准化 `resolve/hold` 的通用工作区生命周期自描述（`workspace.lifecycle` 与 `pool.toml [lifecycle]`），并内置托管 `filauncher` Skill 支持多 IDE 用户级目录同步与自动更新。
+- 兼容本地化 SVN 修改列表头（如中文 `--- 修改列表 'ignore':`）并在 XML 脏检查（`status_dirty`）中忽略 `ignore` / `ignore-on-commit` changelist；加固 `install-flavor` 脱离进程树拉起与健康验收。
+
 ## 0.3.0
 
 - 新增 VHDX 隐藏母盘与差分派生架构：支持多盘 `[vhdx].storeRoots`、泛化母盘编号（`bNN`）、显示名称/标签/备注元数据与 `virtdisk.dll` 重挂父盘/重命名，并新增「设置 → 工程管理 → 母盘与派生」可视化树状工作台（含分支亲缘路由实时模拟器、子盘空间审计与重置、物理槽位异步升级/转回）。
