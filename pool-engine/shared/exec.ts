@@ -334,22 +334,30 @@ export function runCommand(options: {
   };
 }
 
+/** V8 单字符串硬上限（~512M 字符）之下的安全缓冲上限，避免极长子进程输出触发 RangeError: Invalid string length。 */
+const MAX_SAFE_BUFFER_CHARS = 128 * 1024 * 1024;
+
 /**
- * 子进程输出收集。limit=Infinity 时完整保留；否则只留末尾 limit 个字符并记 truncated。
+ * 子进程输出收集。limit=Infinity 时受 MAX_SAFE_BUFFER_CHARS 兜底保护；否则只留末尾 limit 个字符并记 truncated。
  * 分块收集、超过两倍上限才压缩一次，避免每个 chunk 都把整串拼接一遍（大输出时是平方级）。
  */
 class OutputBuffer {
   private chunks: string[] = [];
   private size = 0;
+  private readonly effectiveLimit: number;
   truncated = false;
 
-  constructor(private readonly limit: number) {}
+  constructor(limit: number) {
+    this.effectiveLimit = Math.min(limit, MAX_SAFE_BUFFER_CHARS);
+  }
 
   push(text: string): void {
     if (!text) return;
     this.chunks.push(text);
     this.size += text.length;
-    if (this.size > this.limit * 2) this.compact();
+    if (this.size > this.effectiveLimit * 2 || this.size > MAX_SAFE_BUFFER_CHARS) {
+      this.compact();
+    }
   }
 
   text(): string {
@@ -359,10 +367,20 @@ class OutputBuffer {
   }
 
   private compact(): void {
-    if (this.size <= this.limit) return;
-    const joined = this.chunks.join("");
-    const kept = joined.slice(joined.length - this.limit);
-    this.chunks = [kept];
+    if (this.size <= this.effectiveLimit) return;
+    // 先按 chunk 丢弃超出上限的头部，避免 chunks.join("") 一次性超过 V8 字符串长度上限。
+    let drop = this.size - this.effectiveLimit;
+    let startIdx = 0;
+    while (startIdx < this.chunks.length && drop >= this.chunks[startIdx].length) {
+      drop -= this.chunks[startIdx].length;
+      startIdx += 1;
+    }
+    const tailChunks = startIdx > 0 ? this.chunks.slice(startIdx) : this.chunks;
+    if (tailChunks.length > 0 && drop > 0) {
+      tailChunks[0] = tailChunks[0].slice(drop);
+    }
+    const kept = tailChunks.length > 1 ? tailChunks.join("") : (tailChunks[0] ?? "");
+    this.chunks = kept ? [kept] : [];
     this.size = kept.length;
     this.truncated = true;
   }

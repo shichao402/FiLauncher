@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import ctypes
 import datetime as dt
 import json
@@ -25,7 +26,80 @@ import uuid
 import xml.etree.ElementTree as ET
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+_STORE_LOCK_TLS = threading.local()
+
+
+@contextmanager
+def _store_lock(store: Path, timeout_sec: float = 120.0) -> Iterator[None]:
+    """Cross-process + thread-reentrant advisory lock for a VHDX base store manifest."""
+    key = os.path.normcase(os.path.abspath(str(store)))
+    held: dict[str, int] = getattr(_STORE_LOCK_TLS, "held", None)
+    if held is None:
+        held = {}
+        _STORE_LOCK_TLS.held = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                held.pop(key, None)
+        return
+
+    store.mkdir(parents=True, exist_ok=True)
+    lock_path = store / ".manifest.lock"
+    fh = open(lock_path, "a+b")
+    acquired = False
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    if fh.tell() == 0 and os.fstat(fh.fileno()).st_size == 0:
+                        fh.write(b"0")
+                        fh.flush()
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise VhdxError(
+                        f"Timed out waiting for VHDX store lock: {store}",
+                        exit_code=21,
+                        code="STORE_LOCK_TIMEOUT",
+                    )
+                time.sleep(0.1)
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 DEFAULT_BASE_BLOCK_SIZE_MB = 4
 DEFAULT_CHILD_BLOCK_SIZE_MB = 1
@@ -646,6 +720,10 @@ if ($d) {{
         Where-Object {{ $_.Type -eq 'Basic' -or ($_.Type -ne 'Reserved' -and $_.Size -gt 100MB) }} |
         Select-Object -First 1
     if ($part) {{
+        $vol = $part | Get-Volume -ErrorAction SilentlyContinue
+        if ($vol) {{
+            Write-VolumeCache -InputObject $vol -ErrorAction SilentlyContinue
+        }}
         $toRemove = @()
         if ($part.AccessPaths) {{
             foreach ($ap in $part.AccessPaths) {{
@@ -923,7 +1001,23 @@ def _run_robocopy_monitored(
 ) -> int:
     t0 = time.monotonic()
     last_report = t0
-    cmd = ["robocopy.exe", src, dst, "/E", "/COPY:DAT", "/DCOPY:T", "/MT:16", "/R:1", "/W:1", "/NFL", "/NDL", "/NP"]
+    cmd = [
+        "robocopy.exe",
+        src,
+        dst,
+        "/E",
+        "/COPY:DAT",
+        "/DCOPY:T",
+        "/MT:16",
+        "/R:1",
+        "/W:1",
+        "/NFL",
+        "/NDL",
+        "/NP",
+        "/XD",
+        "System Volume Information",
+        "$RECYCLE.BIN",
+    ]
     fd, log_path = tempfile.mkstemp(prefix="fi-vhdx-rc-", suffix=".log")
     log_fh = os.fdopen(fd, "wb")
     popen_kwargs: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
@@ -1087,6 +1181,9 @@ Set-Partition -InputObject $part -NewDriveLetter {ps_quote(letter)} | Out-Null
             progress_cb=progress_cb,
             cancel_event=cancel_event,
         )
+        # 必须在 try 块内完成刷盘与干净卸载；卸载失败绝不把未刷盘的 base.tmp.vhdx 晋升为 base.vhdx。
+        unmount_vhdx(tmp_vhdx, force=False)
+        mounted = False
         completed = True
     finally:
         if mounted:
@@ -1146,6 +1243,18 @@ def create_child(
 ) -> dict[str, Any]:
     if not NAME_RE.match(name):
         raise VhdxError(f"Invalid child name: {name}", exit_code=64, code="INVALID_NAME")
+    with _store_lock(store):
+        return _create_child_locked(store, name, mount, note, block_size_mb, stale_cmake_relpaths)
+
+
+def _create_child_locked(
+    store: Path,
+    name: str,
+    mount: str | None = None,
+    note: str = "",
+    block_size_mb: int = DEFAULT_CHILD_BLOCK_SIZE_MB,
+    stale_cmake_relpaths: tuple[str, ...] = (),
+) -> dict[str, Any]:
     m = load_manifest(store)
     if m.get("pendingDaily"):
         raise VhdxError("Cannot create child while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
@@ -1299,23 +1408,24 @@ def switch_child(
 
 
 def destroy_child(store: Path, name: str, force_unmount: bool = False) -> dict[str, Any]:
-    m = load_manifest(store)
-    ch = (m.get("children") or {}).get(name)
-    if not ch:
-        raise VhdxError(f"Child not found: {name}", exit_code=20, code="CHILD_NOT_FOUND")
-    unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
-    size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
-    if os.path.exists(ch["vhdx"]):
-        set_readonly(ch["vhdx"], False)
-        os.unlink(ch["vhdx"])
-    del m["children"][name]
-    save_manifest(store, m)
-    return {
-        "ok": True,
-        "name": name,
-        "destroyed": ch["vhdx"],
-        "sizeBeforeGB": round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None,
-    }
+    with _store_lock(store):
+        m = load_manifest(store)
+        ch = (m.get("children") or {}).get(name)
+        if not ch:
+            raise VhdxError(f"Child not found: {name}", exit_code=20, code="CHILD_NOT_FOUND")
+        unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
+        size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
+        if os.path.exists(ch["vhdx"]):
+            set_readonly(ch["vhdx"], False)
+            os.unlink(ch["vhdx"])
+        del m["children"][name]
+        save_manifest(store, m)
+        return {
+            "ok": True,
+            "name": name,
+            "destroyed": ch["vhdx"],
+            "sizeBeforeGB": round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None,
+        }
 
 
 def update_base_meta(
@@ -1530,68 +1640,70 @@ def reset_child(
     force_unmount: bool = False,
     stale_cmake_relpaths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    m = load_manifest(store)
-    if m.get("pendingDaily"):
-        raise VhdxError("Cannot reset child while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
-    ch = (m.get("children") or {}).get(name)
-    if not ch:
-        raise VhdxError(f"Child not found: {name}", exit_code=20, code="CHILD_NOT_FOUND")
-    mount_spec = mount or ch.get("mount")
-    note = ch.get("note", "")
-    t0 = time.monotonic()
-    unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
-    size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
-    if os.path.exists(ch["vhdx"]):
-        set_readonly(ch["vhdx"], False)
-        os.unlink(ch["vhdx"])
-    del m["children"][name]
-    save_manifest(store, m)
-    res = create_child(store, name, mount_spec, note, block_size_mb, stale_cmake_relpaths)
-    res["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 1)
-    res["sizeBeforeGB"] = round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None
-    return res
+    with _store_lock(store):
+        m = load_manifest(store)
+        if m.get("pendingDaily"):
+            raise VhdxError("Cannot reset child while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
+        ch = (m.get("children") or {}).get(name)
+        if not ch:
+            raise VhdxError(f"Child not found: {name}", exit_code=20, code="CHILD_NOT_FOUND")
+        mount_spec = mount or ch.get("mount")
+        note = ch.get("note", "")
+        t0 = time.monotonic()
+        unmount_vhdx(ch["vhdx"], ch.get("mount"), force=force_unmount)
+        size_before_mb = _vhdx_size_mb(ch["vhdx"]) if os.path.exists(ch["vhdx"]) else None
+        if os.path.exists(ch["vhdx"]):
+            set_readonly(ch["vhdx"], False)
+            os.unlink(ch["vhdx"])
+        del m["children"][name]
+        save_manifest(store, m)
+        res = create_child(store, name, mount_spec, note, block_size_mb, stale_cmake_relpaths)
+        res["elapsedMs"] = round((time.monotonic() - t0) * 1000.0, 1)
+        res["sizeBeforeGB"] = round(size_before_mb / 1024.0, 4) if size_before_mb is not None else None
+        return res
 
 
 def compact_chain(store: Path) -> dict[str, Any]:
-    m = load_manifest(store)
-    if m.get("children"):
-        raise VhdxError(
-            f"Cannot compact chain while active children exist: {list(m['children'].keys())}",
-            exit_code=21,
-            code="ACTIVE_CHILDREN",
-        )
-    if m.get("pendingDaily"):
-        raise VhdxError("Cannot compact chain while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
+    with _store_lock(store):
+        m = load_manifest(store)
+        if m.get("children"):
+            raise VhdxError(
+                f"Cannot compact chain while active children exist: {list(m['children'].keys())}",
+                exit_code=21,
+                code="ACTIVE_CHILDREN",
+            )
+        if m.get("pendingDaily"):
+            raise VhdxError("Cannot compact chain while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
 
-    chain: list[str] = list(m.get("dailyChain") or [])
-    base = m["base"]
-    if not chain:
-        return {"ok": True, "alreadyCompact": True, "mergedLayers": [], "head": base}
+        chain: list[str] = list(m.get("dailyChain") or [])
+        base = m["base"]
+        if not chain:
+            return {"ok": True, "alreadyCompact": True, "mergedLayers": [], "head": base}
 
-    t0 = time.monotonic()
-    merged: list[str] = []
-    for idx in range(len(chain) - 1, -1, -1):
-        layer = chain[idx]
-        parent = chain[idx - 1] if idx > 0 else base
-        unmount_vhdx(layer, force=True)
-        unmount_vhdx(parent, force=True)
-        set_readonly(layer, False)
-        set_readonly(parent, False)
-        run_diskpart([f'select vdisk file="{layer}"', "merge vdisk depth=1"])
-        os.unlink(layer)
-        merged.append(layer)
+        t0 = time.monotonic()
+        merged: list[str] = []
+        for idx in range(len(chain) - 1, -1, -1):
+            layer = chain[idx]
+            parent = chain[idx - 1] if idx > 0 else base
+            unmount_vhdx(layer, force=True)
+            unmount_vhdx(parent, force=True)
+            set_readonly(layer, False)
+            set_readonly(parent, False)
+            run_diskpart([f'select vdisk file="{layer}"', "merge vdisk depth=1"])
+            os.unlink(layer)
+            merged.append(layer)
 
-    set_readonly(base, True)
-    m["dailyChain"] = []
-    m["head"] = base
-    save_manifest(store, m)
-    return {
-        "ok": True,
-        "alreadyCompact": False,
-        "mergedLayers": merged,
-        "head": base,
-        "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1),
-    }
+        set_readonly(base, True)
+        m["dailyChain"] = []
+        m["head"] = base
+        save_manifest(store, m)
+        return {
+            "ok": True,
+            "alreadyCompact": False,
+            "mergedLayers": merged,
+            "head": base,
+            "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1),
+        }
 
 
 def daily_begin(
@@ -1600,128 +1712,216 @@ def daily_begin(
     policy: str = "adaptive",
     force_unmount: bool = False,
 ) -> dict[str, Any]:
-    m = load_manifest(store)
-    if m.get("pendingDaily"):
-        raise VhdxError("Daily update already in progress", exit_code=21, code="DAILY_IN_PROGRESS", data={"pendingDaily": m["pendingDaily"]})
+    with _store_lock(store):
+        m = load_manifest(store)
+        if m.get("pendingDaily"):
+            raise VhdxError("Daily update already in progress", exit_code=21, code="DAILY_IN_PROGRESS", data={"pendingDaily": m["pendingDaily"]})
 
-    children = list((m.get("children") or {}).keys())
-    if not children:
-        compacted = None
-        if m.get("dailyChain"):
-            compacted = compact_chain(store)
-            m = load_manifest(store)
-        base = m["base"]
-        unmount_vhdx(base, force=True)
-        set_readonly(base, False)
-        mounted_at = mount_vhdx(base, mount)
+        children = list((m.get("children") or {}).keys())
+        if not children:
+            compacted = None
+            if m.get("dailyChain"):
+                compacted = compact_chain(store)
+                m = load_manifest(store)
+            base = m["base"]
+            unmount_vhdx(base, force=True)
+            set_readonly(base, False)
+            mounted_at = mount_vhdx(base, mount)
+            m["pendingDaily"] = {
+                "mode": "base",
+                "vhdx": base,
+                "parent": None,
+                "mount": mounted_at,
+                "stashedChild": None,
+                "startedAt": utc_now(),
+            }
+            save_manifest(store, m)
+            return {
+                "ok": True,
+                "skipped": False,
+                "mode": "base",
+                "vhdx": base,
+                "mount": mounted_at,
+                "stashedChild": None,
+                "compacted": compacted,
+            }
+
+        if policy == "skip":
+            return {"ok": True, "skipped": True, "reason": "active_children_present", "children": children}
+
+        target_norm = norm_mount(mount)
+        stashed = None
+        for cname, cmeta in (m.get("children") or {}).items():
+            if cmeta.get("mount") and norm_mount(cmeta["mount"]) == target_norm:
+                unmount_vhdx(cmeta["vhdx"], cmeta["mount"], force=force_unmount)
+                stashed = {"name": cname, "mount": cmeta["mount"]}
+                cmeta["mount"] = None
+                break
+
+        parent = m["head"]
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+        daily_vhdx = str(store / f"daily-{stamp}.vhdx")
+        suffix = 2
+        while os.path.exists(daily_vhdx):
+            daily_vhdx = str(store / f"daily-{stamp}-{suffix}.vhdx")
+            suffix += 1
+        bs = int(m.get("blockSizeMB") or DEFAULT_BASE_BLOCK_SIZE_MB)
+        create_differencing(daily_vhdx, parent, block_size_mb=bs)
+        try:
+            mounted_at = mount_vhdx(daily_vhdx, mount)
+        except Exception:
+            unmount_vhdx(daily_vhdx, mount, force=True)
+            if os.path.exists(daily_vhdx):
+                os.unlink(daily_vhdx)
+            if stashed and stashed["name"] in m["children"]:
+                sc = m["children"][stashed["name"]]
+                sc["mount"] = mount_vhdx(sc["vhdx"], stashed["mount"])
+            save_manifest(store, m)
+            raise
+
         m["pendingDaily"] = {
-            "mode": "base",
-            "vhdx": base,
-            "parent": None,
+            "mode": "daily",
+            "vhdx": daily_vhdx,
+            "parent": parent,
             "mount": mounted_at,
-            "stashedChild": None,
+            "stashedChild": stashed,
             "startedAt": utc_now(),
         }
         save_manifest(store, m)
         return {
             "ok": True,
             "skipped": False,
-            "mode": "base",
-            "vhdx": base,
+            "mode": "daily",
+            "vhdx": daily_vhdx,
             "mount": mounted_at,
-            "stashedChild": None,
-            "compacted": compacted,
+            "stashedChild": stashed,
         }
 
-    if policy == "skip":
-        return {"ok": True, "skipped": True, "reason": "active_children_present", "children": children}
 
-    target_norm = norm_mount(mount)
-    stashed = None
-    for cname, cmeta in (m.get("children") or {}).items():
-        if cmeta.get("mount") and norm_mount(cmeta["mount"]) == target_norm:
-            unmount_vhdx(cmeta["vhdx"], cmeta["mount"], force=force_unmount)
-            stashed = {"name": cname, "mount": cmeta["mount"]}
-            cmeta["mount"] = None
-            break
+def squash_unreferenced_daily_layers(store: Path) -> dict[str, Any]:
+    """Merge top daily layers that have no child VHDX referencing their target parent.
 
-    parent = m["head"]
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    daily_vhdx = str(store / f"daily-{stamp}.vhdx")
-    bs = int(m.get("blockSizeMB") or DEFAULT_BASE_BLOCK_SIZE_MB)
-    create_differencing(daily_vhdx, parent, block_size_mb=bs)
-    try:
-        mounted_at = mount_vhdx(daily_vhdx, mount)
-    except Exception:
-        unmount_vhdx(daily_vhdx, mount, force=True)
-        if os.path.exists(daily_vhdx):
-            os.unlink(daily_vhdx)
-        if stashed and stashed["name"] in m["children"]:
-            sc = m["children"][stashed["name"]]
-            sc["mount"] = mount_vhdx(sc["vhdx"], stashed["mount"])
-        save_manifest(store, m)
-        raise
+    Preserves base.vhdx and every layer at or below the highest child-referenced parent
+    untouched (+R), while collapsing unreferenced tail daily layers down to depth 1 above
+    the highest pinned layer so dailyChain never grows unboundedly when dirty/affinity
+    children stay anchored on an older layer.
+    """
+    with _store_lock(store):
+        m = load_manifest(store)
+        if m.get("pendingDaily"):
+            raise VhdxError("Cannot squash chain while daily update is in progress", exit_code=21, code="DAILY_IN_PROGRESS")
+        chain: list[str] = list(m.get("dailyChain") or [])
+        base = m["base"]
+        if not chain:
+            return {"ok": True, "alreadyCompact": True, "mergedLayers": [], "head": base, "chainDepth": 0}
+        children = m.get("children") or {}
+        if not children:
+            res = compact_chain(store)
+            res["chainDepth"] = 0
+            return res
 
-    m["pendingDaily"] = {
-        "mode": "daily",
-        "vhdx": daily_vhdx,
-        "parent": parent,
-        "mount": mounted_at,
-        "stashedChild": stashed,
-        "startedAt": utc_now(),
-    }
-    save_manifest(store, m)
-    return {
-        "ok": True,
-        "skipped": False,
-        "mode": "daily",
-        "vhdx": daily_vhdx,
-        "mount": mounted_at,
-        "stashedChild": stashed,
-    }
+        base_norm = os.path.normcase(os.path.abspath(base))
+        chain_norms = [os.path.normcase(os.path.abspath(p)) for p in chain]
+        max_pinned_idx = -1
+        for cmeta in children.values():
+            cp_raw = str((cmeta or {}).get("parent") or "").strip()
+            if not cp_raw:
+                return {"ok": True, "alreadyCompact": True, "skipped": "unknown_child_parent", "mergedLayers": [], "head": m["head"], "chainDepth": len(chain)}
+            cp = os.path.normcase(os.path.abspath(cp_raw))
+            if cp == base_norm:
+                continue
+            if cp in chain_norms:
+                max_pinned_idx = max(max_pinned_idx, chain_norms.index(cp))
+            else:
+                return {"ok": True, "alreadyCompact": True, "skipped": "external_child_parent", "mergedLayers": [], "head": m["head"], "chainDepth": len(chain)}
+
+        # floor_idx is the lowest dailyChain index that no child depends on, so we may merge into it.
+        floor_idx = max_pinned_idx + 1
+        if floor_idx >= len(chain) - 1:
+            return {"ok": True, "alreadyCompact": True, "mergedLayers": [], "head": m["head"], "chainDepth": len(chain)}
+
+        t0 = time.monotonic()
+        merged: list[str] = []
+        while len(chain) - 1 > floor_idx:
+            layer = chain[-1]
+            parent = chain[-2]
+            unmount_vhdx(layer, force=True)
+            unmount_vhdx(parent, force=True)
+            set_readonly(layer, False)
+            set_readonly(parent, False)
+            run_diskpart([f'select vdisk file="{layer}"', "merge vdisk depth=1"])
+            os.unlink(layer)
+            set_readonly(parent, True)
+            chain.pop()
+            merged.append(layer)
+            m["dailyChain"] = list(chain)
+            m["head"] = chain[-1]
+            save_manifest(store, m)
+
+        return {
+            "ok": True,
+            "alreadyCompact": False,
+            "mergedLayers": merged,
+            "head": m["head"],
+            "chainDepth": len(chain),
+            "elapsedMs": round((time.monotonic() - t0) * 1000.0, 1),
+        }
 
 
 def daily_end(store: Path, abort: bool = False, force_unmount: bool = False) -> dict[str, Any]:
-    m = load_manifest(store)
-    pending = m.get("pendingDaily")
-    if not pending:
-        raise VhdxError("No daily update in progress", exit_code=20, code="NO_DAILY_PENDING")
-    mode = pending["mode"]
-    vhdx_path = pending["vhdx"]
-    stashed = pending.get("stashedChild")
-    unmount_vhdx(vhdx_path, pending.get("mount"), force=force_unmount)
+    with _store_lock(store):
+        m = load_manifest(store)
+        pending = m.get("pendingDaily")
+        if not pending:
+            raise VhdxError("No daily update in progress", exit_code=20, code="NO_DAILY_PENDING")
+        mode = pending["mode"]
+        vhdx_path = pending["vhdx"]
+        stashed = pending.get("stashedChild")
+        unmount_vhdx(vhdx_path, pending.get("mount"), force=force_unmount)
 
-    if abort:
-        if mode == "daily" and os.path.exists(vhdx_path):
-            set_readonly(vhdx_path, False)
-            os.unlink(vhdx_path)
-        elif mode == "base":
+        if abort:
+            if mode == "daily" and os.path.exists(vhdx_path):
+                set_readonly(vhdx_path, False)
+                os.unlink(vhdx_path)
+            elif mode == "base":
+                set_readonly(vhdx_path, True)
+        else:
             set_readonly(vhdx_path, True)
-    else:
-        set_readonly(vhdx_path, True)
-        if mode == "daily":
-            m.setdefault("dailyChain", []).append(vhdx_path)
-            m["head"] = vhdx_path
+            if mode == "daily":
+                m.setdefault("dailyChain", []).append(vhdx_path)
+                m["head"] = vhdx_path
 
-    restored_child = None
-    if stashed and stashed.get("name") in (m.get("children") or {}):
-        sc_name = stashed["name"]
-        sc_mount = stashed["mount"]
-        sc = m["children"][sc_name]
-        sc["mount"] = mount_vhdx(sc["vhdx"], sc_mount)
-        restored_child = {"name": sc_name, "mount": sc["mount"]}
+        restored_child = None
+        if stashed and stashed.get("name") in (m.get("children") or {}):
+            sc_name = stashed["name"]
+            sc_mount = stashed["mount"]
+            sc = m["children"][sc_name]
+            sc["mount"] = mount_vhdx(sc["vhdx"], sc_mount)
+            restored_child = {"name": sc_name, "mount": sc["mount"]}
 
-    m["pendingDaily"] = None
-    save_manifest(store, m)
-    return {
-        "ok": True,
-        "aborted": bool(abort),
-        "mode": mode,
-        "vhdx": vhdx_path,
-        "head": m["head"],
-        "chainDepth": len(m.get("dailyChain") or []),
-        "restoredChild": restored_child,
-    }
+        m["pendingDaily"] = None
+        save_manifest(store, m)
+
+        squashed = None
+        if not abort and mode == "daily" and len(m.get("dailyChain") or []) > 1:
+            try:
+                squashed = squash_unreferenced_daily_layers(store)
+                m = load_manifest(store)
+            except Exception as exc:
+                squashed = {"ok": False, "error": str(exc)}
+
+        out = {
+            "ok": True,
+            "aborted": bool(abort),
+            "mode": mode,
+            "vhdx": m["head"] if (not abort and mode == "daily") else vhdx_path,
+            "head": m["head"],
+            "chainDepth": len(m.get("dailyChain") or []),
+            "restoredChild": restored_child,
+        }
+        if squashed is not None:
+            out["squashed"] = squashed
+        return out
 
 
 def reconcile_mounts(store_root: Path | str | Sequence[Path | str]) -> dict[str, Any]:

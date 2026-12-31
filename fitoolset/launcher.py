@@ -650,8 +650,6 @@ def _slot_is_ephemeral_clean(ctx: ToolContext, slot: dict, occupied_slot_ids: se
     slot_id = str(slot.get("id") or "")
     if not slot_id or slot_id in occupied_slot_ids:
         return False
-    if slot.get("copy"):
-        return False
     if hold_ids(slot):
         return False
     if lease_active(slot.get("lease")):
@@ -1194,14 +1192,16 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
         if not _slot_is_ephemeral_clean(ctx, slot, occupied_ids):
             skipped_followers.append({"slotId": slot_id, "branch": slot_branch, "reason": "occupied_or_dirty"})
             continue
+        copy_id = str(slot.get("copy") or "").strip()
         candidates.append({
             "slotId": slot_id,
             "branch": slot_branch,
+            "copyId": copy_id,
             "path": str(slot.get("path") or ""),
             "childName": str(vmeta.get("child") or slot_id),
             "blockSizeMB": int(vmeta.get("blockSizeMB") or vhdx_cfg["childBlockSizeMB"]),
             "holdId": operation_hold({"id": f"vhdx-maint:{slot_id}"}),
-            "ident": {"poolRoot": p_root, "branch": slot_branch},
+            "ident": {"poolRoot": p_root, "branch": slot_branch, **({"copyId": copy_id} if copy_id else {})},
         })
 
     # Phase 2: hold -> detach -> daily_begin, with full rollback on any failure.
@@ -1242,6 +1242,7 @@ def vhdx_base_maintain_begin(ctx: ToolContext, settings: dict, request: dict) ->
             "path": slot_path,
             "childName": cand["childName"],
             "blockSizeMB": cand["blockSizeMB"],
+            **({"copyId": cand["copyId"]} if cand.get("copyId") else {}),
             **({"holdId": cand["holdId"], "poolRoot": p_root} if hold_acquired else {}),
         })
         if not reusable_mount and slot_path:
@@ -1303,10 +1304,15 @@ def vhdx_base_maintain_end(ctx: ToolContext, settings: dict, request: dict) -> d
         finally:
             if item.get("holdId") and item.get("poolRoot") and item.get("branch"):
                 try:
+                    ident = {
+                        "poolRoot": str(item["poolRoot"]),
+                        "branch": str(item["branch"]),
+                        **({"copyId": str(item["copyId"])} if item.get("copyId") else {}),
+                    }
                     pool_call(
                         ctx,
                         settings,
-                        {"poolRoot": str(item["poolRoot"]), "branch": str(item["branch"])},
+                        ident,
                         "unhold",
                         ["--hold-id", str(item["holdId"]), "--confirm-closed"],
                     )

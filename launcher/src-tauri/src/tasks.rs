@@ -1061,7 +1061,10 @@ fn active_occupied_slot_ids(projects: &[Value], sessions: &crate::occupancy::Boa
     let mut ids = Vec::new();
     for p in projects {
         let pid = p["id"].as_str().unwrap_or("");
-        if sessions.get(pid).is_some_and(|e| e.state == "active") {
+        let is_active = sessions.get(pid).is_some_and(|e| e.state == "active");
+        let is_claimed = p["claim"].is_object();
+        let is_pinned = p["pinnedSlot"] == true;
+        if is_active || is_claimed || is_pinned {
             let sid = p["inspection"]["slotId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -1075,6 +1078,59 @@ fn active_occupied_slot_ids(projects: &[Value], sessions: &crate::occupancy::Boa
         }
     }
     ids
+}
+
+struct VhdxMaintGuard {
+    key: String,
+}
+
+static ACTIVE_VHDX_MAINT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+impl Drop for VhdxMaintGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_VHDX_MAINT.get() {
+            if let Ok(mut set) = lock.lock() {
+                set.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn acquire_vhdx_maint_guard(
+    state: &Shared,
+    task_id: &str,
+    pool_root: &str,
+    branch: &str,
+    log_session: Option<&crate::logs::LogSession>,
+) -> Result<VhdxMaintGuard, String> {
+    let key = format!(
+        "{}|{}",
+        crate::domain::normalize_root(pool_root).to_ascii_lowercase(),
+        branch.trim().to_ascii_lowercase()
+    );
+    let set_lock = ACTIVE_VHDX_MAINT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut logged_wait = false;
+    loop {
+        if is_task_canceled(state, task_id) {
+            return Err("已取消".into());
+        }
+        {
+            let mut set = set_lock.lock().map_err(|_| "VHDX 维护锁异常")?;
+            if set.insert(key.clone()) {
+                return Ok(VhdxMaintGuard { key });
+            }
+        }
+        if !logged_wait {
+            logged_wait = true;
+            let msg = format!("VHDX 母盘维护 · 排队中：等待同分支（{branch}）隐藏母盘维护完成");
+            let _ = set_task_status(state, task_id, "queued", &msg, log_session);
+            if let Some(session) = log_session {
+                session.write_note(&format!("[QUEUE] {msg}"));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 fn pool_has_vhdx_section(pool_root: &str) -> bool {
@@ -1166,24 +1222,34 @@ fn execute_pipeline(
     let mut canceled_midway = false;
 
     // 隐藏 VHDX 母盘维护：计划任务对池化工程执行时，自动切换为母盘/增量层维护并在收尾保证封锁 +R 与恢复跟随子盘。
+    // `_vhdx_maint_guard` 持有至 `vhdx-base-maintain-end` 结束后再释放，彻底串行化同 (poolRoot, branch) 的母盘维护。
+    let mut _vhdx_maint_guard: Option<VhdxMaintGuard> = None;
     let mut vhdx_maint: Option<Value> = None;
     if schedule_mode && request["usesPool"] == true {
         let pool_root_str = request["project"]["poolRoot"].as_str().unwrap_or("");
         let branch_str = request["project"]["branch"].as_str().unwrap_or("");
         let link_name_str = request["project"]["linkName"].as_str().unwrap_or("");
         if !pool_root_str.is_empty() && !branch_str.is_empty() && pool_has_vhdx_section(pool_root_str) {
-            let _maint_permit = match acquire_for_task(
-                state,
-                id,
-                &["svn-io".to_owned()],
-                Some("VHDX 母盘维护准备"),
-                log_session.as_ref(),
-            ) {
-                Ok(p) => Some(p),
-                Err(_) => {
-                    canceled_midway = true;
-                    None
+            match acquire_vhdx_maint_guard(state, id, pool_root_str, branch_str, log_session.as_ref()) {
+                Ok(g) => _vhdx_maint_guard = Some(g),
+                Err(_) => canceled_midway = true,
+            }
+            let _maint_permit = if !canceled_midway {
+                match acquire_for_task(
+                    state,
+                    id,
+                    &["svn-io".to_owned()],
+                    Some("VHDX 母盘维护准备"),
+                    log_session.as_ref(),
+                ) {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        canceled_midway = true;
+                        None
+                    }
                 }
+            } else {
+                None
             };
             if !canceled_midway {
                 let occupied_slot_ids = state
@@ -1569,6 +1635,7 @@ fn execute_pipeline(
             }
         }
     }
+    drop(_vhdx_maint_guard);
 
     if canceled_midway || is_task_canceled(state, id) {
         if let Some(session) = log_session { session.finish("canceled", None, "已取消", None, None); }

@@ -527,8 +527,10 @@ class TestVhdxHelpers(unittest.TestCase):
         import sys
         real_popen = vhdx.subprocess.Popen
         seen_stdout: list[object] = []
+        seen_cmds: list[list[str]] = []
 
         def fake_popen(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
             seen_stdout.append(kwargs.get("stdout"))
             script = "import sys; sys.stdout.write('A'*65536); sys.stderr.write('B'*65536)"
             return real_popen([sys.executable, "-c", script], *args, **kwargs)
@@ -537,6 +539,9 @@ class TestVhdxHelpers(unittest.TestCase):
             rc = vhdx._run_robocopy_monitored("src", "dst", label="test-large-ok")
         self.assertEqual(rc, 0)
         self.assertNotEqual(seen_stdout[0], vhdx.subprocess.PIPE)
+        self.assertIn("/XD", seen_cmds[0])
+        self.assertIn("System Volume Information", seen_cmds[0])
+        self.assertIn("$RECYCLE.BIN", seen_cmds[0])
 
         def fake_popen_fail(cmd, *args, **kwargs):
             script = "import sys; sys.stdout.write('A'*4096 + 'ERR_TAIL_MARKER'); sys.stderr.write('STDERR_END'); sys.exit(8)"
@@ -778,6 +783,158 @@ Set-Partition -InputObject $part -NewDriveLetter {vhdx.ps_quote(letter)} | Out-N
         self.assertEqual(method, "virtdisk:1MB")
         bat_sum, _, _ = vhdx._inspect_vhdx_bat(child)
         self.assertEqual(bat_sum["blockSizeMB"], 1.0)
+
+    def test_daily_begin_avoids_same_second_filename_collision(self) -> None:
+        store = self.tmp / "b_collide"
+        store.mkdir(parents=True)
+        base_vhdx = store / "base.vhdx"
+        base_vhdx.write_bytes(b"0")
+        vhdx.save_manifest(store, {
+            "version": 1,
+            "branch": "trunk",
+            "base": str(base_vhdx),
+            "dailyChain": [],
+            "head": str(base_vhdx),
+            "children": {"s01": {"vhdx": str(store / "verify-s01.vhdx"), "mount": str(self.tmp / "s01")}},
+            "pendingDaily": None,
+        })
+        fixed_now = vhdx.dt.datetime(2026, 12, 29, 17, 2, 9, tzinfo=vhdx.dt.timezone.utc)
+        # Pre-create the exact timestamp file to simulate a same-second collision
+        (store / "daily-20261229-170209.vhdx").write_bytes(b"existing")
+        created_paths: list[str] = []
+
+        def fake_create_diff(path: str, parent: str, block_size_mb: int = 4):
+            created_paths.append(path)
+            Path(path).write_bytes(b"new")
+            return (1.0, "virtdisk:4MB")
+
+        class FixedDatetime(vhdx.dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now
+
+        with (
+            mock.patch.object(vhdx.dt, "datetime", FixedDatetime),
+            mock.patch.object(vhdx, "create_differencing", side_effect=fake_create_diff),
+            mock.patch.object(vhdx, "mount_vhdx", return_value=str(self.tmp / "maint")),
+        ):
+            res = vhdx.daily_begin(store, str(self.tmp / "maint"), policy="adaptive")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "daily")
+        self.assertTrue(res["vhdx"].endswith("daily-20261229-170209-2.vhdx"))
+        self.assertEqual(len(created_paths), 1)
+
+    def test_vhdx_base_maintain_detaches_clean_auto_expand_copy_with_copy_id(self) -> None:
+        pool_root = self.tmp / "pool_ae"
+        store_root = self.tmp / "vhdx_ae"
+        base_store = store_root / "b01"
+        base_store.mkdir(parents=True)
+        (base_store / "base.vhdx").write_bytes(b"0")
+        vhdx.save_manifest(base_store, {
+            "version": 1, "branch": "trunk",
+            "base": str(base_store / "base.vhdx"), "dailyChain": [],
+            "head": str(base_store / "base.vhdx"), "children": {},
+        })
+        pool_root.mkdir(parents=True)
+        (pool_root / "pool.toml").write_text(f'[vhdx]\nstoreRoot = "{store_root.as_posix()}"\n', encoding="utf-8")
+        fake_view = {
+            "slots": [
+                {
+                    "id": "s03", "branch": "trunk", "copy": "ae-copy-1",
+                    "path": str(self.tmp / "s03"), "phase": "ready", "state": "idle",
+                    "holds": [], "lease": None,
+                    "vhdx": {"base": "b01", "child": "s03", "blockSizeMB": 1},
+                },
+                {
+                    "id": "s04", "branch": "trunk", "copy": "pinned-copy-2",
+                    "path": str(self.tmp / "s04"), "phase": "ready", "state": "idle",
+                    "holds": [{"id": "filauncher-pin:story1"}], "lease": None,
+                    "vhdx": {"base": "b01", "child": "s04", "blockSizeMB": 1},
+                },
+            ]
+        }
+        ctx = mock.MagicMock()
+        with (
+            mock.patch.object(launcher, "pool_status", return_value=fake_view),
+            mock.patch.object(launcher, "status_dirty", return_value=False),
+            mock.patch.object(launcher, "pool_call") as m_pool_call,
+            mock.patch.object(vhdx, "destroy_child") as m_destroy,
+            mock.patch.object(vhdx, "daily_begin", return_value={"mode": "daily", "mount": str(self.tmp / "s03")}),
+            mock.patch.object(vhdx, "daily_end", return_value={"mode": "daily", "chainDepth": 1}),
+            mock.patch.object(vhdx, "create_child"),
+        ):
+            res = launcher.vhdx_base_maintain_begin(ctx, {}, {"poolRoot": str(pool_root), "branch": "trunk", "occupiedSlotIds": []})
+            self.assertEqual([d["slotId"] for d in res["detachedFollowers"]], ["s03"])
+            self.assertEqual(res["detachedFollowers"][0]["copyId"], "ae-copy-1")
+            self.assertEqual([s["slotId"] for s in res["skippedFollowers"]], ["s04"])
+            self.assertEqual(m_pool_call.call_args.args[2].get("copyId"), "ae-copy-1")
+            m_destroy.assert_called_once_with(base_store, "s03", force_unmount=False)
+
+            m_pool_call.reset_mock()
+            launcher.vhdx_base_maintain_end(ctx, {}, {"baseStore": str(base_store), "ok": True, "detachedFollowers": res["detachedFollowers"]})
+            self.assertEqual(m_pool_call.call_args.args[2].get("copyId"), "ae-copy-1")
+
+    def test_init_base_does_not_promote_when_unmount_fails(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        src = self.tmp / "src_dir"
+        src.mkdir(parents=True)
+        (src / "a.txt").write_text("ok", encoding="utf-8")
+        store = self.tmp / "b_fail"
+
+        def fake_create_base(path: str, size_gb: int, bs: int):
+            Path(path).write_bytes(b"tmp")
+            return "virtdisk:4MB"
+
+        with (
+            mock.patch.object(vhdx, "create_base_vhdx", side_effect=fake_create_base),
+            mock.patch.object(vhdx, "pick_free_drive_letter", return_value="Z"),
+            mock.patch.object(vhdx, "run_ps", return_value=""),
+            mock.patch.object(vhdx, "_run_robocopy_monitored", return_value=1),
+            mock.patch.object(vhdx, "unmount_vhdx", side_effect=vhdx.VhdxError("dismount failed")),
+        ):
+            with self.assertRaises(vhdx.VhdxError):
+                vhdx.init_base(store, str(src), size_gb=1, allow_dirty=True)
+        self.assertFalse((store / "base.vhdx").exists())
+        self.assertFalse((store / "base.tmp.vhdx").exists())
+
+    def test_squash_unreferenced_daily_layers_keeps_base_pinned_child_safe(self) -> None:
+        store = self.tmp / "b_squash"
+        store.mkdir(parents=True)
+        base = store / "base.vhdx"
+        d1 = store / "daily-1.vhdx"
+        d2 = store / "daily-2.vhdx"
+        d3 = store / "daily-3.vhdx"
+        for p in (base, d1, d2, d3):
+            p.write_bytes(b"0")
+        vhdx.save_manifest(store, {
+            "version": 1,
+            "branch": "trunk",
+            "base": str(base),
+            "dailyChain": [str(d1), str(d2), str(d3)],
+            "head": str(d3),
+            "children": {"s05": {"vhdx": str(store / "verify-s05.vhdx"), "parent": str(base), "mount": str(self.tmp / "s05")}},
+            "pendingDaily": None,
+        })
+        merges: list[list[str]] = []
+        with (
+            mock.patch.object(vhdx, "unmount_vhdx", return_value=False),
+            mock.patch.object(vhdx, "set_readonly"),
+            mock.patch.object(vhdx, "run_diskpart", side_effect=lambda lines: merges.append(lines) or ""),
+        ):
+            res = vhdx.squash_unreferenced_daily_layers(store)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["alreadyCompact"])
+        self.assertEqual(res["chainDepth"], 1)
+        self.assertEqual(res["head"], str(d1))
+        self.assertEqual(len(merges), 2)
+        self.assertTrue(base.exists())
+        self.assertTrue(d1.exists())
+        self.assertFalse(d2.exists())
+        self.assertFalse(d3.exists())
+        m = vhdx.load_manifest(store)
+        self.assertEqual(m["dailyChain"], [str(d1)])
+        self.assertEqual(m["head"], str(d1))
 
 
 if __name__ == "__main__":

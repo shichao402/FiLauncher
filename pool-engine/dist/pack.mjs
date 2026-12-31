@@ -2218,18 +2218,22 @@ cwd=${options.cwd}
     done
   };
 }
+var MAX_SAFE_BUFFER_CHARS = 128 * 1024 * 1024;
 var OutputBuffer = class {
-  constructor(limit) {
-    this.limit = limit;
-  }
   chunks = [];
   size = 0;
+  effectiveLimit;
   truncated = false;
+  constructor(limit) {
+    this.effectiveLimit = Math.min(limit, MAX_SAFE_BUFFER_CHARS);
+  }
   push(text) {
     if (!text) return;
     this.chunks.push(text);
     this.size += text.length;
-    if (this.size > this.limit * 2) this.compact();
+    if (this.size > this.effectiveLimit * 2 || this.size > MAX_SAFE_BUFFER_CHARS) {
+      this.compact();
+    }
   }
   text() {
     this.compact();
@@ -2237,10 +2241,19 @@ var OutputBuffer = class {
     return this.chunks[0] ?? "";
   }
   compact() {
-    if (this.size <= this.limit) return;
-    const joined = this.chunks.join("");
-    const kept = joined.slice(joined.length - this.limit);
-    this.chunks = [kept];
+    if (this.size <= this.effectiveLimit) return;
+    let drop = this.size - this.effectiveLimit;
+    let startIdx = 0;
+    while (startIdx < this.chunks.length && drop >= this.chunks[startIdx].length) {
+      drop -= this.chunks[startIdx].length;
+      startIdx += 1;
+    }
+    const tailChunks = startIdx > 0 ? this.chunks.slice(startIdx) : this.chunks;
+    if (tailChunks.length > 0 && drop > 0) {
+      tailChunks[0] = tailChunks[0].slice(drop);
+    }
+    const kept = tailChunks.length > 1 ? tailChunks.join("") : tailChunks[0] ?? "";
+    this.chunks = kept ? [kept] : [];
     this.size = kept.length;
     this.truncated = true;
   }

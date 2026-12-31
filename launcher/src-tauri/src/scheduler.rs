@@ -265,9 +265,43 @@ fn schedule_running(m: &Model, schedule_id: &str) -> bool {
     })
 }
 
+fn dedup_pool_branch_projects(projects: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashMap;
+    // 同池同分支下若存在自动扩容出来的临时副本卡（copyId 非空、pinnedSlot=false），
+    // 定时维护（尤其 VHDX 隐藏母盘维护）只应针对同一 (poolRoot, branch) 派发 1 次，
+    // 优先保留主卡（无 copyId），避免多卡并发抢同一母盘导致 DAILY_IN_PROGRESS / VHDX_EXISTS 冲突。
+    let mut chosen_index: HashMap<(String, String), usize> = HashMap::new();
+    let mut keep = vec![true; projects.len()];
+    for (idx, p) in projects.iter().enumerate() {
+        if p["origin"].as_str() != Some("pool") {
+            continue;
+        }
+        let pool_root = crate::domain::normalize_root(p["poolRoot"].as_str().unwrap_or("")).to_ascii_lowercase();
+        let branch = p["branch"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        if pool_root.is_empty() || branch.is_empty() {
+            continue;
+        }
+        let key = (pool_root, branch);
+        let is_primary = p["copyId"].as_str().map(str::trim).unwrap_or("").is_empty();
+        if let Some(&prev_idx) = chosen_index.get(&key) {
+            let prev_primary = projects[prev_idx]["copyId"].as_str().map(str::trim).unwrap_or("").is_empty();
+            if is_primary && !prev_primary {
+                keep[prev_idx] = false;
+                chosen_index.insert(key, idx);
+            } else {
+                keep[idx] = false;
+            }
+        } else {
+            chosen_index.insert(key, idx);
+        }
+    }
+    projects.into_iter().enumerate().filter_map(|(i, p)| keep[i].then_some(p)).collect()
+}
+
 /// 为单条定时任务构造本批次的全部流水线请求：
 /// - 将 `toolId`（原子工具或嵌套工具链）展平为原子步骤列表；
 /// - 绑定项目集且命中多个工程时，按工程拆分为独立的流水线子任务（共享 scheduleBatchId），各工程并行推进并竞争每步并发配额；
+/// - 同池同分支的多张非固定副本卡（如自动扩容槽位）去重为 1 项，避免并发抢占同一 VHDX 隐藏母盘；
 /// - 未绑定项目集或未命中任何工程时，生成 1 条任务以保留独立执行或跳过记录。
 fn requests_for_schedule(settings: &Value, all_projects: &[Value], sched: &Value, scheduled: Option<i64>, automatic: bool, sessions: &crate::occupancy::Board) -> Result<Vec<Value>, String> {
     let id = sched["id"].as_str().unwrap_or_default();
@@ -290,11 +324,11 @@ fn requests_for_schedule(settings: &Value, all_projects: &[Value], sched: &Value
             .filter(|p| p["origin"] != "copy" && p["pinnedSlot"] != true && crate::domain::set_matches(&target_set, p))
             .cloned().collect();
         (target_set, matched)
-};
+    };
 
     // 定时自动派发保护正在被使用的工程（含桌面手动打开观测到的占用）：逐个跳过活跃工程。
     let matched_any = !matched_all.is_empty();
-    let projects: Vec<Value> = if automatic {
+    let filtered: Vec<Value> = if automatic {
         matched_all.into_iter().filter(|p| {
             let pid = p["id"].as_str().unwrap_or("");
             !sessions.get(pid).is_some_and(|e| e.state == "active")
@@ -302,6 +336,7 @@ fn requests_for_schedule(settings: &Value, all_projects: &[Value], sched: &Value
     } else {
         matched_all
     };
+    let projects = dedup_pool_branch_projects(filtered);
 
     // 绑定项目集且命中的工程全部活跃：本批次不提交、不记为已执行，下一轮轮询再判定。
     if projects.is_empty() && !set_id.is_empty() && matched_any {
@@ -696,5 +731,36 @@ mod tests {
         ]);
         assert!(requests_for_schedule(&settings, &projects, &settings["schedules"][0], Some(1000), true, &all_busy).unwrap().is_empty(),
             "全部命中工程活跃时本批次不提交，待下轮判定");
+    }
+
+    #[test]
+    fn deduplicates_auto_expand_copies_sharing_pool_and_branch() {
+        let settings = json!({
+            "pools": [{"id": "p-full", "root": "D:/workspace/OSG-Pool-Full"}],
+            "sets": [{"id": "set-full", "label": "全量池", "pools": ["p-full"], "rules": [], "buttons": []}],
+            "apps": [{"id": "svn-tool", "kind": "tool"}],
+            "schedules": [{
+                "id": "nightly", "label": "每日预热", "enabled": true, "time": "01:00", "setId": "set-full",
+                "toolId": "svn-tool"
+            }]
+        });
+        let projects = vec![
+            json!({"id": "auto-1", "origin": "pool", "poolId": "p-full", "poolRoot": "D:/workspace/OSG-Pool-Full", "branch": "trunk", "name": "trunk-auto-1", "copyId": "c1", "pinnedSlot": false}),
+            json!({"id": "main-trunk", "origin": "pool", "poolId": "p-full", "poolRoot": "D:/workspace/OSG-Pool-Full", "branch": "trunk", "name": "Trunk验收", "pinnedSlot": false}),
+            json!({"id": "auto-2", "origin": "pool", "poolId": "p-full", "poolRoot": "D:/workspace/OSG-Pool-Full", "branch": "trunk", "name": "trunk-auto-2", "copyId": "c2", "pinnedSlot": false}),
+            json!({"id": "pub-s2", "origin": "pool", "poolId": "p-full", "poolRoot": "D:/workspace/OSG-Pool-Full", "branch": "OSPub_S2", "name": "OSPub_S2", "pinnedSlot": false}),
+        ];
+        // 同池同分支只派发 1 次且优先选主卡（无 copyId）
+        let reqs = requests_for_schedule(&settings, &projects, &settings["schedules"][0], Some(1000), true, &Default::default()).unwrap();
+        let ids: Vec<&str> = reqs.iter().filter_map(|r| r["project"]["id"].as_str()).collect();
+        assert_eq!(ids, vec!["main-trunk", "pub-s2"]);
+
+        // 主卡被占用时，从空闲自动扩容副本中只选 1 张执行，绝不并发派发多张
+        let busy_main = crate::occupancy::Board::from([
+            ("main-trunk".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+        ]);
+        let reqs_when_main_busy = requests_for_schedule(&settings, &projects, &settings["schedules"][0], Some(1000), true, &busy_main).unwrap();
+        let ids_busy: Vec<&str> = reqs_when_main_busy.iter().filter_map(|r| r["project"]["id"].as_str()).collect();
+        assert_eq!(ids_busy, vec!["auto-1", "pub-s2"]);
     }
 }
