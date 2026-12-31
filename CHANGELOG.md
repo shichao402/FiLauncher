@@ -1,5 +1,11 @@
 # FiLauncher Changelog
 
+## 0.4.1
+
+- 更新渠道自由切换（`dev` / `stable`）与本地部署版本接入 Relkit 更新：`install-flavor` 嵌入 runtime bootstrap 与 `relkit-updater.exe`（`releaseCode=0`），支持手动选渠道检查、下载与安装更新且默认不在后台自动覆盖；兼容迁移历史 `local` 渠道并修复设置保存时覆盖更新渠道的问题。
+- VHDX 隐藏母盘与差分派生并发加固：新增母盘目录跨进程文件锁（`_store_lock`）、同 `(poolRoot, branch)` 定时任务去重与串行维护锁（`VhdxMaintGuard`）、未引用增量层清理合并（`squash_unreferenced_daily_layers`），并将已认领席位与固定独占槽位纳入占用保护。
+- `pool-engine` 子进程输出缓冲新增安全上限（`MAX_SAFE_BUFFER_CHARS`），防止超长输出触发 V8 `RangeError: Invalid string length`。
+
 ## 0.4.0
 
 - 新增 VHDX 槽位元信息透出、`launcher-ctl vhdx`（`status` / `audit` / `reset` / `events`）全链路事件审计日志与自身锁豁免，支持 `resolve` 按需自动扩容 VHDX 子盘及 `[autoExpand]` 弹性缩容工具 `pool-shrink`。
