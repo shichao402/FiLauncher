@@ -5,6 +5,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { ToolsSettings, compareScannedTool, resolveSourceSyncStatus } from './ToolsSettings';
 import * as launcherApi from './lib/api';
 import { previewSettings, type ScannedTool, type Settings, type ToolSourceView } from './lib/api';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 afterEach(() => {
   cleanup();
@@ -337,5 +339,12 @@ describe('ToolsSettings workbench', () => {
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('自动更新 1 个'));
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('补齐依赖 1 个'));
     expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('跳过 1 个（本地已修改）'));
+  });
+
+  it('prevents .source-row from shrinking inside scrollable flex column .source-list', () => {
+    const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8');
+    const match = stylesCss.match(/\.source-row\{([^}]*)\}/);
+    expect(match).not.toBeNull();
+    expect(match?.[1]).toMatch(/\b(?:flex\s*:\s*(?:none|0\s+0)|flex-shrink\s*:\s*0)\b/);
   });
 });
