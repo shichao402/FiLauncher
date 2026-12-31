@@ -53,8 +53,9 @@ fn generate_updater_types(manifest_dir: &Path, out_dir: &Path) {
         .expect("生成 relkit updater ProtoJSON 失败");
 }
 
-/// 只有 CI producer 会同时给出 bootstrap、releaseCode、版本与渠道；四者齐备才把
-/// bootstrap 嵌进二进制。本地构建四者都不给，写空文件，运行期据此停用更新。
+/// CI producer 与本地部署脚本（install-flavor.mjs）都会给出 bootstrap、releaseCode、版本与渠道；
+/// 四者齐备才把 bootstrap 嵌进二进制（code=0 表示本地部署构建，正整数表示 CI 发布号）。
+/// 裸 cargo build / tauri dev 四者都不给，写空文件，运行期据此停用更新。
 #[cfg(feature = "desktop")]
 fn relkit_release(out_dir: &Path) {
     use std::fs;
@@ -77,15 +78,18 @@ fn relkit_release(out_dir: &Path) {
         panic!("{} 未设置：{} 必须同时设置", missing.0, KEYS.join("、"));
     }
     let [bootstrap, code, version, channel] = [&values[0], &values[1], &values[2], &values[3]];
-    let parsed: i64 = code.parse().unwrap_or(0);
-    if parsed <= 0 {
-        panic!("FILAUNCHER_RELEASE_CODE 必须是正整数，当前是 {code}");
+    let parsed: i64 = code.parse().unwrap_or(-1);
+    if parsed < 0 {
+        panic!("FILAUNCHER_RELEASE_CODE 必须是非负整数（0 表示本地部署构建，正整数表示 CI 发布号），当前是 {code}");
     }
     if channel != "dev" && channel != "stable" {
         panic!("FILAUNCHER_RELEASE_CHANNEL 只能是 dev 或 stable，当前是 {channel}");
     }
     println!("cargo:rerun-if-changed={bootstrap}");
     let text = fs::read_to_string(bootstrap).unwrap_or_else(|error| panic!("读取 relkit bootstrap 失败 {bootstrap}：{error}"));
+    if text.trim().is_empty() {
+        panic!("relkit bootstrap 文件为空：{bootstrap}");
+    }
     fs::write(&target, text).expect("写入 relkit bootstrap 失败");
     println!("cargo:rustc-env=FILAUNCHER_RELEASE_CODE={parsed}");
     println!("cargo:rustc-env=FILAUNCHER_RELEASE_VERSION={version}");

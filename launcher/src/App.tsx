@@ -441,7 +441,7 @@ export default function App() {
         schedulesView={schedulesView} concurrencyView={concurrencyView} onRunSchedule={id=>guard(async()=>{const receipt=await api<{taskId:string;logId?:string;count?:number}>('POST',`/api/schedules/${encodeURIComponent(id)}/run`,{});await refresh();showNotice((receipt.count??1)>1?`定时任务已提交 ${receipt.count} 个工程流水线，按并发配额并行推进`:'定时任务已受理，可在工具日志实时查看输出',receipt.logId??receipt.taskId);return receipt;})}
         onViewTask={id=>{const found=tasks.find(t=>t.id===id);if(found?.logId){openLog(found.logId);return;}setSelectedTask(id);setTaskPanel(true)}}
         update={update} onUpdate={(command:UpdateCommand)=>void guard(async()=>setUpdate(await updateCall(command)))}
-        onChannel={(channel:'dev'|'stable')=>void guard(async()=>{const next=await updateSetChannel(channel);setUpdate(next);showNotice(`已切换到 ${channel} 渠道，请重新检查更新`);})}
+        onChannel={(channel:'dev'|'stable')=>void guard(async()=>{const next=await updateSetChannel(channel);setUpdate(next);setSettings(prev=>prev?{...prev,update:{channel:next.channel}}:prev);showNotice(next.enabled?`已切换到 ${channel} 渠道，请重新检查更新`:`已保存默认更新渠道：${channel}`);})}
         skillsView={skillsView} skillsBusy={skillsBusy} onRefreshSkills={refreshSkills} onSyncSkills={syncSkills} onSaveSkillsConfig={saveSkillsConfig}
         activeNode={activeNode} kernelHealth={kernelHealth} capabilities={capabilities}/>}
     </main>}
@@ -1131,12 +1131,15 @@ export function AddLocalProject({initial,onClose,onAdd,onBorrowed,pools,projects
 function UpdateSection({view,onUpdate,onChannel}:{view:UpdateView;onUpdate:(c:UpdateCommand)=>void;onChannel:(c:'dev'|'stable')=>void}) {
   const next=view.available,busy=updateBusy(view),p=view.progress;
   const percent=p&&p.total>0?Math.min(100,Math.floor(p.received*100/p.total)):0;
+  const isLocalBuild=view.enabled&&view.currentCode===0;
+  const channelValue:'dev'|'stable'=view.channel==='dev'?'dev':'stable';
+  const canSwitchChannel=(view.enabled||native)&&!busy&&view.phase!=='applied';
   return <>
-    <div className="settings-card"><h2>当前版本<span className="badge info">{view.channel==='local'?'本地构建':view.channel}</span></h2>
+    <div className="settings-card"><h2>当前版本<span className="badge info">{channelValue}</span>{isLocalBuild&&<span className="badge info">本地部署</span>}</h2>
       <p>FiLauncher v{view.currentVersion}{view.checkedAt?` · 上次检查 ${new Date(view.checkedAt).toLocaleString()}`:''}</p>
-      {view.enabled&&<Field label="更新渠道" hint="dev 先拿新版本，stable 只收正式版。切换后立即生效并写入设置，重启后保留；会清空当前渠道的检查结果，请重新检查更新。">
-        <select value={view.channel==='stable'?'stable':'dev'} disabled={busy||view.phase==='applied'} onChange={e=>onChannel(e.target.value as 'dev'|'stable')}><option value="dev">dev（开发版）</option><option value="stable">stable（正式版）</option></select>
-      </Field>}
+      <Field label="更新渠道" hint={isLocalBuild?'本地部署构建不会在后台自动覆盖。请先选择 dev 或 stable，再点击「检查更新」与「立即安装并重启」；切换到发布版后恢复自动更新。':'dev 先拿新版本，stable 只收正式版。切换后立即生效并写入设置，重启后保留；会清空当前渠道的检查结果，请重新检查更新。'}>
+        <select aria-label="更新渠道" value={channelValue} disabled={!canSwitchChannel} onChange={e=>onChannel(e.target.value as 'dev'|'stable')}><option value="stable">stable（正式版）</option><option value="dev">dev（开发版）</option></select>
+      </Field>
       <p role={view.phase==='error'?'alert':'status'}>{busy&&<Loader2 size={13} className="spin"/>} {updateSummary(view)}</p>
       {view.phase==='downloading'&&p&&p.total>0&&<progress max={100} value={percent} aria-label="下载进度" style={{width:'100%'}}/>}
       {view.phase!=='downloading'&&view.message&&!['disabled','error','applying','applied','fallback'].includes(view.phase)&&<p>{view.message}</p>}
@@ -1147,7 +1150,7 @@ function UpdateSection({view,onUpdate,onChannel}:{view:UpdateView;onUpdate:(c:Up
       </div>}
     </div>
     {next&&(next.releaseNotes||next.releaseNotesUrl)&&<div className="settings-card"><h2>v{next.version} 更新说明</h2>{next.releaseNotes&&<p style={{whiteSpace:'pre-wrap'}}>{next.releaseNotes}</p>}{next.releaseNotesUrl&&<code>{next.releaseNotesUrl}</code>}</div>}
-    <div className="info-box">后台每 4 小时检查一次，发现新版会自动下载，空闲时自动安装并重启。也可在下载完成后立即安装，只重启 Launcher，不关闭已打开的工程应用；有工具任务或依赖安装在排队或执行时，仍须先等它们结束。</div>
+    <div className="info-box">{isLocalBuild?'当前为本地部署构建：不会后台自动检查或覆盖，可随时选择 dev / stable 渠道并手动检查、下载和安装更新。安装只重启 Launcher，不关闭已打开的工程应用；有工具任务或依赖安装在排队或执行时，仍须先等它们结束。':'后台每 4 小时检查一次，发现新版会自动下载，空闲时自动安装并重启。也可在下载完成后立即安装，只重启 Launcher，不关闭已打开的工程应用；有工具任务或依赖安装在排队或执行时，仍须先等它们结束。'}</div>
   </>;
 }
 
@@ -1232,6 +1235,9 @@ projects:Project[];initialProjectId?:string|null;onInitialProjectConsumed?:()=>v
   const [targetSetId,setTargetSetId]=useState<string|null>(null);
   const [paramHistory,setParamHistory]=useState<ParamHistory>({values:{},lastRun:{}});
   useEffect(()=>{let alive=true;void fetchParamHistory().then(h=>{if(alive)setParamHistory(h);});return()=>{alive=false;};},[]);
+  useEffect(()=>{
+    setDraft(prev=>({...prev,update:value.update?structuredClone(value.update):prev.update}));
+  },[value.update?.channel]);
   const httpMode=isHttpNode(activeNode);
   const navGroups=([
     {title:'工程管理',items:[

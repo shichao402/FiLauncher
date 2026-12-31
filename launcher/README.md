@@ -22,7 +22,7 @@ Windows 单实例、系统托盘、Tauri 2 / 系统 WebView2 / React / TypeScrip
 - 窗口关闭隐藏到托盘，托盘点击恢复；重复启动转交现有实例。退出不关闭 IDE，也不收工，再次启动后重新观测占用；正在执行时拒绝退出。
 - 快速启动：全局快捷键（默认 `Alt+Shift+Space`，设置里可改或关闭）弹出小输入框，输入分支和应用的片段回车打开，详见下文“快速启动”。
 - 实时占用观测与自动收工：按工具配置声明式识别当前打开工程的 GUI 应用，点击启动另有 60 秒启动保护窗，桌面手动打开的应用也会自动亮灯并保护槽位，空闲超过宽限期（默认 30 分钟，可在设置中修改）自动放弃占用，详见下文。
-- 通过 Relkit 自动更新：只有 CI 发布的 Windows 安装版启用，详见下文“自动更新与发布”。
+- 通过 Relkit 自动更新：CI 发布的 Windows 安装版启用完整自动更新；通过 `scripts/install-flavor.mjs` 部署的本地安装版同样接入 Relkit 更新（可自选 `dev`/`stable` 渠道并手动升级），详见下文“自动更新与发布”。
 
 ## 0.1.1 生成反馈修复
 
@@ -74,7 +74,7 @@ HTTP 接口：`GET /api/deps`、`POST /api/deps/check`、`POST /api/deps/install
 
 更新由 Relkit 引擎 `relkit-updater.exe` 执行，宿主按 `src-tauri/proto/updater/v2/updater.proto` 的 ProtoJSON 行协议驱动，不链接 SDK。产品 id 为 `filauncher`，服务器为 `https://publish.firoyang.com`（只读数据面 `https://update.firoyang.com`），声明与 CI 凭据清单见仓根 `relkit.project.json` 与 `relkit.custody.json`。
 
-启动 60 秒后首次检查，之后每 4 小时检查一次。在“设置 → 软件更新”或托盘也可以手动检查。查到新版后自动下载，空闲时自动安装并重启，无需确认。Launcher 观测到应用仍在使用工程（或存在活跃的受保护/启动保护占用）时，自动安装会等待；也可在设置中点击“立即安装并重启”，只重启 Launcher，不关闭已打开的工程应用，也不释放工程保护。两种方式都必须等工具任务（包括工程池维护）和依赖安装结束，且安装交接期间不接收新任务。如果上次更新回滚或需要处理，请手动检查再试。本地 `npm run desktop:build` 产物不嵌入运行时 bootstrap，更新入口显示停用。
+启动 60 秒后首次检查，之后每 4 小时检查一次。在“设置 → 软件更新”或托盘也可以手动检查。查到新版后自动下载，空闲时自动安装并重启，无需确认。Launcher 观测到应用仍在使用工程（或存在活跃的受保护/启动保护占用）时，自动安装会等待；也可在设置中点击“立即安装并重启”，只重启 Launcher，不关闭已打开的工程应用，也不释放工程保护。两种方式都必须等工具任务（包括工程池维护）和依赖安装结束，且安装交接期间不接收新任务。如果上次更新回滚或需要处理，请手动检查再试。通过 `scripts/install-flavor.mjs` 部署的本地安装版会嵌入 Relkit bootstrap 与 `relkit-updater.exe`（`releaseCode=0`），支持在设置页自由选择 `dev`/`stable` 渠道并手动检查、下载和安装更新（默认不在后台自动覆盖）；未注入 bootstrap 的裸 `cargo build` / `npm run desktop:build` 产物则停用更新。
 
 发布流程：通过 GitHub Actions [`.github/workflows/release.yml`](../.github/workflows/release.yml) 发布，`releaseCode` 由 Relkit 服务器统一分配（ADR 0025）。修改仓根 `VERSION.json`（纯 `x.y.z`）并运行 `node scripts/version.mjs sync` 同步派生清单、更新 `CHANGELOG.md`（需有 `## <x.y.z>` 段落）后，推送 `v<x.y.z>` 标签发 `stable`（同步附带 GitHub Release 安装包），或手动触发 `workflow_dispatch` 发 `dev`。构建阶段由 `scripts/stage-relkit.mjs` 拉取验签引擎并执行 `proto` 逐字节漂移门禁。
 

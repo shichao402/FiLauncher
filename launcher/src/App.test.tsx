@@ -191,6 +191,28 @@ it('edits an app as one command with occupancy and console options', async () =>
     } finally { call.mockRestore(); }
   });
 
+  it('allows switching update channels on a local-deployed build', async () => {
+    const localView: UpdateView = { ...previewUpdate, enabled: true, channel: 'stable', currentVersion: '0.4.0-local', currentCode: 0, phase: 'idle', message: null };
+    const call = vi.spyOn(launcherApi, 'updateCall').mockResolvedValue(localView);
+    const setCh = vi.spyOn(launcherApi, 'updateSetChannel').mockResolvedValue({ ...localView, channel: 'dev' });
+    try {
+      await loaded();
+      fireEvent.click(screen.getByRole('button', { name: '设置' }));
+      fireEvent.click(screen.getByRole('button', { name: '软件更新' }));
+      expect(screen.getByText('本地部署')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '检查更新' })).toBeTruthy();
+      const select = screen.getByLabelText('更新渠道') as HTMLSelectElement;
+      expect(select.value).toBe('stable');
+      expect(select.disabled).toBe(false);
+      fireEvent.change(select, { target: { value: 'dev' } });
+      await waitFor(() => expect(setCh).toHaveBeenCalledWith('dev'));
+      await waitFor(() => expect(screen.getByText(/已切换到 dev 渠道/)).toBeTruthy());
+    } finally {
+      call.mockRestore();
+      setCh.mockRestore();
+    }
+  });
+
   it('enables attached tools without removed validation flags and obeys card buttons', async () => {
     await loaded();
     expect(screen.getAllByRole('button', { name: 'Cursor' }).some(b=>(b as HTMLButtonElement).disabled===false)).toBe(true);

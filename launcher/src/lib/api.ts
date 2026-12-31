@@ -732,7 +732,7 @@ export type SkillsSyncResult = {
   ok:boolean;mode?:string;updated:string[];skipped?:string[];removed:string[];
   errors:{ideId:string;message:string}[];view:SkillsView;
 };
-export type Settings = {runtime:{python:string;node:string;toolsetRoot:string;poolEntry:string};pools:Pool[];sets:ProjectSet[];apps:Profile[];schedules?:Schedule[];concurrency?:Record<string,number>;appearance:{theme:string;closeToTray:boolean;notifications:boolean};occupancy:{graceMinutes:number};launch?:{allowLinks:boolean};logs?:LogsConfig;palette:{enabled:boolean;hotkey:string};skills?:SkillsConfig;toolSource?:ToolSource};
+export type Settings = {runtime:{python:string;node:string;toolsetRoot:string;poolEntry:string};pools:Pool[];sets:ProjectSet[];apps:Profile[];schedules?:Schedule[];concurrency?:Record<string,number>;appearance:{theme:string;closeToTray:boolean;notifications:boolean};occupancy:{graceMinutes:number};launch?:{allowLinks:boolean};logs?:LogsConfig;palette:{enabled:boolean;hotkey:string};skills?:SkillsConfig;toolSource?:ToolSource;update?:{channel:string}};
 export const GRACE_LIMITS={min:1,max:1440,default:30} as const;
 /** 与原生侧 palette::DEFAULT_HOTKEY 一致。 */
 export const DEFAULT_HOTKEY='Alt+Shift+Space';
@@ -1108,8 +1108,8 @@ export type UpdatePhase = 'disabled'|'idle'|'checking'|'up-to-date'|'available'|
 export type UpdateView = {enabled:boolean;channel:string;currentVersion:string;currentCode:number;phase:UpdatePhase;message:string|null;
   available:{planId:string;version:string;code:number;mandatory:boolean;releaseNotes:string;releaseNotesUrl:string}|null;
   progress:{received:number;total:number;bytesPerSecond:number}|null;manualUrl:string|null;checkedAt:number|null};
-export const previewUpdate:UpdateView={enabled:false,channel:'local',currentVersion:'0.1.1',currentCode:0,phase:'disabled',
-  message:'界面预览不接入更新；只有 CI 发布的 Windows 安装版会自动更新。',available:null,progress:null,manualUrl:null,checkedAt:null};
+export const previewUpdate:UpdateView={enabled:false,channel:'stable',currentVersion:'0.1.1',currentCode:0,phase:'disabled',
+  message:'界面预览不接入更新；Windows 安装版与本地部署版均可选择渠道并更新。',available:null,progress:null,manualUrl:null,checkedAt:null};
 export type UpdateCommand='update_status'|'update_check'|'update_apply';
 export type UpdateChannelCommand='update_set_channel';
 export async function updateCall(command:UpdateCommand):Promise<UpdateView> {
@@ -1135,7 +1135,9 @@ export function updateSummary(view:UpdateView) {
     case 'up-to-date':return '已是最新版本。';
     case 'available':return next?`发现新版本 v${next.version}${next.mandatory?'（必须更新）':''}。`:'发现新版本。';
     case 'downloading':{const p=view.progress;return p&&p.total>0?`正在下载 ${formatBytes(p.received)} / ${formatBytes(p.total)}（${Math.floor(p.received*100/p.total)}%）`:'正在下载更新包…';}
-    case 'downloaded':return `${next?`v${next.version} `:'更新包'}已下载，空闲后会自动安装并重启 FiLauncher。`;
+    case 'downloaded':return view.currentCode===0
+      ?`${next?`v${next.version} `:'更新包'}已下载，本地构建不会自动覆盖，请点击「立即安装并重启」。`
+      :`${next?`v${next.version} `:'更新包'}已下载，空闲后会自动安装并重启 FiLauncher。`;
     case 'applying':return view.message??'正在安装更新…';
     case 'applied':return view.message??'重新打开 FiLauncher 后更新生效。';
     case 'fallback':return view.message??'当前版本无法自动升级，请下载完整安装包。';

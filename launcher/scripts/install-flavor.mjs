@@ -23,12 +23,99 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LAUNCHER = ROOT;
+const REPO_ROOT = resolve(LAUNCHER, "..");
 const SRC_TAURI = join(LAUNCHER, "src-tauri");
 const MANIFEST = join(LAUNCHER, "release-manifest.json");
 const TAURI_CONF = join(SRC_TAURI, "tauri.conf.json");
 const OVERLAY = join(SRC_TAURI, "target", "dev-overlay.json");
+const TARGET_TRIPLE = "x86_64-pc-windows-msvc";
+const TARGET_PLATFORM = "windows-amd64";
 
 const USAGE = "用法: node scripts/install-flavor.mjs dev|stable [--relaunch|--no-relaunch] [--background] [--launch-only]";
+
+export function buildFlavorOverlay({ conf, spec, localNsisExists = false }) {
+  const icons = (conf.bundle.icon || []).map(p =>
+    spec.iconSuffix ? p.replace(/(\.(png|ico))$/, `${spec.iconSuffix}$1`) : p);
+  return {
+    productName: spec.displayName,
+    identifier: spec.identifier,
+    version: conf.version,
+    bundle: {
+      ...conf.bundle,
+      icon: icons,
+      externalBin: ["binaries/relkit-updater"],
+      ...(localNsisExists ? { useLocalToolsDir: true } : {}),
+    },
+    app: {
+      ...conf.app,
+      windows: conf.app.windows.map(w => ({
+        ...w,
+        title: w.label === "palette" ? `${spec.displayName} 快速启动` : spec.displayName,
+      })),
+    },
+  };
+}
+
+export function buildLocalBuildEnv({ baseEnv = process.env, flavor, dataDir, version, bootstrapPath }) {
+  return {
+    ...baseEnv,
+    FILAUNCHER_FLAVOR: flavor,
+    FILAUNCHER_DATA_DIRNAME: dataDir,
+    FILAUNCHER_RELKIT_BOOTSTRAP: bootstrapPath,
+    FILAUNCHER_RELEASE_CODE: "0",
+    FILAUNCHER_RELEASE_VERSION: `${version}-local`,
+    FILAUNCHER_RELEASE_CHANNEL: flavor,
+  };
+}
+
+function validateBootstrapFile(path) {
+  if (!existsSync(path)) throw new Error(`缺少 runtime bootstrap：${path}`);
+  const doc = JSON.parse(readFileSync(path, "utf8"));
+  if (doc?.schema !== "relkit.runtime-bootstrap/2") {
+    throw new Error(`${path} 的 schema 应为 relkit.runtime-bootstrap/2，实际 ${doc?.schema}`);
+  }
+  if (doc.product !== "filauncher") {
+    throw new Error(`${path} 属于产品 ${doc.product}，不是 filauncher`);
+  }
+}
+
+async function prepareLocalRelkit({ env }) {
+  const offline = env.FILAUNCHER_RELKIT_OFFLINE === "1";
+  const relkitCli = join(REPO_ROOT, ".relkit", "tools", "relkit.exe");
+  const bootstrapPath = join(REPO_ROOT, ".relkit", "runtime-bootstrap.json");
+  const python = env.PYTHON || "python";
+
+  if (!(offline && existsSync(bootstrapPath))) {
+    if (!(offline && existsSync(relkitCli))) {
+      run(python, [join(REPO_ROOT, "scripts", "relkit_tool.py"), "--component", "cli", "--platform", TARGET_PLATFORM, "--out-name", "relkit.exe"], { cwd: REPO_ROOT, env });
+    }
+    mkdirSync(dirname(bootstrapPath), { recursive: true });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        run(relkitCli, ["bootstrap", "build", "--project", join(REPO_ROOT, "relkit.project.json"), "--out", bootstrapPath], { cwd: REPO_ROOT, env });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 3) {
+          log(`bootstrap build 第 ${attempt} 次失败，1 秒后重试…`);
+          await sleep(1000);
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+  }
+
+  validateBootstrapFile(bootstrapPath);
+  run(process.execPath, [join(REPO_ROOT, "scripts", "stage-relkit.mjs"), TARGET_TRIPLE], { cwd: REPO_ROOT, env });
+
+  const stagedUpdater = join(SRC_TAURI, "binaries", `relkit-updater-${TARGET_TRIPLE}.exe`);
+  if (!existsSync(stagedUpdater)) {
+    throw new Error(`缺少已验签的更新引擎：${stagedUpdater}`);
+  }
+  return bootstrapPath;
+}
 
 function log(m) { process.stderr.write(`[install-flavor] ${m}\n`); }
 function run(file, args, opts = {}) {
@@ -293,27 +380,22 @@ async function main() {
 
   log(`档位=${opts.flavor} 显示名=${spec.displayName} 目标目录=${destination}`);
 
-  // 覆盖层：显示名、identifier、图标只在这里注入，绝不写回 tauri.conf.json。
-  const icons = (conf.bundle.icon || []).map(p =>
-    spec.iconSuffix ? p.replace(/(\.(png|ico))$/, `${spec.iconSuffix}$1`) : p);
-  const overlay = {
-    productName: spec.displayName,
-    identifier: spec.identifier,
-    version: conf.version,
-    bundle: { ...conf.bundle, icon: icons },
-    app: { ...conf.app, windows: conf.app.windows.map(w => ({
-      ...w, title: w.label === "palette" ? `${spec.displayName} 快速启动` : spec.displayName,
-    })) },
-  };
+  // 准备 Relkit runtime bootstrap 与已验签引擎（支持 FILAUNCHER_RELKIT_OFFLINE=1 离线复用）。
+  const bootstrapPath = await prepareLocalRelkit({ env: process.env });
+
+  // 覆盖层：显示名、identifier、图标与 externalBin 只在这里注入，绝不写回 tauri.conf.json。
+  const localNsisExists = existsSync(join(SRC_TAURI, "target", ".tauri", "NSIS"));
+  const overlay = buildFlavorOverlay({ conf, spec, localNsisExists });
   mkdirSync(dirname(OVERLAY), { recursive: true });
   writeFileSync(OVERLAY, JSON.stringify(overlay, null, 2));
 
-  const env = {
-    ...process.env,
-    FILAUNCHER_FLAVOR: opts.flavor,
-    FILAUNCHER_DATA_DIRNAME: spec.dataDir,
-    // 本地构建不接更新：不注入任何 FILAUNCHER_RELEASE_* 变量，build.rs 会写空 bootstrap。
-  };
+  const env = buildLocalBuildEnv({
+    baseEnv: process.env,
+    flavor: opts.flavor,
+    dataDir: spec.dataDir,
+    version: conf.version,
+    bootstrapPath,
+  });
   try {
     // 1) 前端产物（本地构建特有；CI producer 已单独做，二者共用同一条 tauri build 路径）。
     const tauriCli = join(LAUNCHER, "node_modules", "@tauri-apps", "cli", "tauri.js");
@@ -347,6 +429,7 @@ async function main() {
     // 5) 验收：目标目录出现 exe 和卸载入口。主 exe 名来自 Cargo 二进制名，
     // 与显示名无关（productName 只影响安装包名/快捷方式/卸载登记名）。
     if (!existsSync(exe)) throw new Error(`安装后未找到 ${exe}`);
+    if (!existsSync(join(destination, "relkit-updater.exe"))) throw new Error("安装后未找到 relkit-updater.exe");
     if (!existsSync(join(destination, "uninstall.exe"))) throw new Error("安装后没有卸载入口");
     log(`完成: ${exe}（卸载登记名 ${spec.displayName}）`);
 

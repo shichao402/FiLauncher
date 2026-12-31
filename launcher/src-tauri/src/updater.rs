@@ -2,10 +2,11 @@
 //!
 //! 宿主只做三件事：拼 ClientProfile / Runtime、把结果投影给设置页、在引擎要求时退出。
 //! 协议解析、验签、版本比较、文件替换与重启全部由 relkit-updater 完成。
-//! 只有 CI 发布构建（build.rs 拿到 bootstrap、releaseCode、版本与渠道）才启用；
-//! 本地构建在设置页显示“此构建未接入更新”。
+//! 只有构建期注入 bootstrap、releaseCode、版本与渠道（CI 发布号 > 0，本地部署构建 = 0）才启用；
+//! 裸构建在设置页显示“此构建未接入更新”。
 //!
-//! 查到新版即下载，等 Launcher 空闲后自动交接安装并重启。
+//! CI 构建查到新版即下载，等 Launcher 空闲后自动交接安装并重启。
+//! 本地部署构建（current_code == 0）默认不自动后台检查或覆盖，用户选好渠道后手动检查与安装。
 
 use std::{
     collections::HashMap,
@@ -27,7 +28,7 @@ use serde_json::json;
 use tauri::{menu::MenuItem, AppHandle, Emitter, Manager, Wry};
 
 const PRODUCT: &str = "filauncher";
-const DISPLAY_NAME: &str = "FiLauncher";
+const DISPLAY_NAME: &str = if cfg!(dev_flavor) { "FiLauncher Dev" } else { "FiLauncher" };
 const BOOTSTRAP: &str = include_str!(concat!(env!("OUT_DIR"), "/relkit-bootstrap.json"));
 const RELEASE_CODE: Option<&str> = option_env!("FILAUNCHER_RELEASE_CODE");
 const RELEASE_VERSION: Option<&str> = option_env!("FILAUNCHER_RELEASE_VERSION");
@@ -103,16 +104,15 @@ pub struct UpdateState {
 impl UpdateState {
     pub fn new(app: &AppHandle) -> Arc<Self> {
         let disabled = disabled_reason();
-        // 设置已在 setup 里托管：渠道来自用户设置，本地构建缺项时回退到构建渠道。
-        let channel = app.try_state::<Shared>()
-            .and_then(|shared| shared.model.lock().ok().map(|m| m.settings["update"]["channel"].as_str().unwrap_or("local").to_string()))
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(default_channel);
+        // 设置已在 setup 里托管：渠道来自用户设置，历史 "local" 或缺项回退到有效渠道（dev/stable）。
+        let stored_channel = app.try_state::<Shared>()
+            .and_then(|shared| shared.model.lock().ok().and_then(|m| m.settings["update"]["channel"].as_str().map(str::to_string)));
+        let channel = normalize_channel(stored_channel.as_deref());
         let view = UpdateView {
             enabled: disabled.is_none(),
             channel: channel.clone(),
             current_version: current_version(app),
-            current_code: release_code().unwrap_or(0),
+            current_code: build_release_code().unwrap_or(0),
             phase: if disabled.is_some() { Phase::Disabled } else { Phase::Idle },
             message: disabled,
             available: None,
@@ -186,6 +186,7 @@ impl UpdateState {
 fn menu_text(view: &UpdateView) -> String {
     match (&view.phase, &view.available) {
         (Phase::Available, Some(next)) => format!("有可用更新 v{}", next.version),
+        (Phase::Downloaded, Some(next)) if view.current_code == 0 => format!("v{} 已下载，点击安装更新", next.version),
         (Phase::Downloaded, Some(next)) => format!("v{} 已下载，空闲后自动安装", next.version),
         (Phase::Downloading, _) => "正在下载更新…".to_string(),
         (Phase::Applying, _) => "正在安装更新…".to_string(),
@@ -197,16 +198,27 @@ fn current_version(app: &AppHandle) -> String {
     RELEASE_VERSION.map(str::to_string).unwrap_or_else(|| app.package_info().version.to_string())
 }
 
-fn release_code() -> Option<i64> {
-    RELEASE_CODE.and_then(|code| code.parse::<i64>().ok()).filter(|code| *code > 0)
+fn build_release_code() -> Option<i64> {
+    RELEASE_CODE.and_then(|code| code.parse::<i64>().ok()).filter(|code| *code >= 0)
 }
 
-fn disabled_reason() -> Option<String> {
-    if BOOTSTRAP.trim().is_empty() || release_code().is_none() || RELEASE_CHANNEL.is_none() {
-        return Some("此构建未接入更新（只有 CI 发布构建启用自动更新）。".into());
+fn auto_update_enabled() -> bool {
+    build_release_code().is_some_and(|code| code > 0)
+}
+
+fn disabled_reason_for(bootstrap: &str, code: Option<i64>, channel: Option<&str>) -> Option<String> {
+    if bootstrap.trim().is_empty() || code.is_none() || !matches!(channel, Some("dev" | "stable")) {
+        return Some("此构建未接入更新（缺少 Relkit 更新引导配置）。".into());
     }
     if !cfg!(windows) {
         return Some("自动更新只支持 Windows 安装版。".into());
+    }
+    None
+}
+
+fn disabled_reason() -> Option<String> {
+    if let Some(reason) = disabled_reason_for(BOOTSTRAP, build_release_code(), RELEASE_CHANNEL) {
+        return Some(reason);
     }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -247,9 +259,20 @@ fn install_layout(exe: &Path) -> Result<InstallLayout, String> {
     })
 }
 
-/// 构建时渠道：CI 发布构建为 dev/stable，本地构建为 local。设置缺项时用它兜底。
+/// 构建时渠道：优先取构建注入的 dev/stable，否则按档位返回 dev / stable（永不返回无效的 "local"）。
 pub fn default_channel() -> String {
-    RELEASE_CHANNEL.unwrap_or("local").to_string()
+    if let Some(ch) = RELEASE_CHANNEL.filter(|c| *c == "dev" || *c == "stable") {
+        return ch.to_string();
+    }
+    if cfg!(dev_flavor) { "dev".to_string() } else { "stable".to_string() }
+}
+
+fn normalize_channel(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        Some("dev") => "dev".to_string(),
+        Some("stable") => "stable".to_string(),
+        _ => default_channel(),
+    }
 }
 
 fn open_updater(channel: &str) -> Result<Updater, String> {
@@ -269,7 +292,7 @@ fn open_updater(channel: &str) -> Result<Updater, String> {
     let sidecar = layout.install_root.join(&layout.sidecar_relpath);
     let runtime = proto::Runtime {
         channel: channel.to_string(),
-        current_code: release_code().unwrap_or(0),
+        current_code: build_release_code().unwrap_or(0),
         client_selectors: HashMap::from([("os-arch".to_string(), selector.to_string())]),
         data_dir: data_dir.to_string_lossy().into_owned(),
         install: Some(proto::InstallSpec {
@@ -553,12 +576,12 @@ enum Trigger { Manual, Scheduled, IdlePoll }
 #[derive(Debug, PartialEq, Eq)]
 enum Step { Check, Install }
 
-fn next_step(phase: Phase, trigger: Trigger, paused: bool) -> Option<Step> {
+fn next_step(phase: Phase, trigger: Trigger, paused: bool, auto_update: bool) -> Option<Step> {
     match (phase, trigger) {
         (Phase::Disabled | Phase::Applying | Phase::Applied, _) => None,
-        (Phase::Downloaded, _) => Some(Step::Install),
+        (Phase::Downloaded, _) if auto_update => Some(Step::Install),
         (_, Trigger::Manual) => Some(Step::Check),
-        (_, Trigger::Scheduled) if !paused => Some(Step::Check),
+        (_, Trigger::Scheduled) if auto_update && !paused => Some(Step::Check),
         _ => None,
     }
 }
@@ -583,10 +606,13 @@ async fn run_update(app: AppHandle, trigger: Trigger) -> UpdateView {
     let Some(_guard) = BusyGuard::acquire(&state) else { return state.snapshot(); };
     let phase = state.snapshot().phase;
     let paused = state.paused_after_rollback.load(Ordering::SeqCst);
-    let Some(step) = next_step(phase, trigger, paused) else { return state.snapshot(); };
+    let auto_update = auto_update_enabled();
+    let Some(step) = next_step(phase, trigger, paused, auto_update) else { return state.snapshot(); };
     if matches!(trigger, Trigger::Manual) { state.paused_after_rollback.store(false, Ordering::SeqCst); }
     if step == Step::Check { check_and_download(&app, &state).await; }
-    apply_with_plan_refresh(&app, &state, UpdateMode::Automatic).await;
+    if auto_update {
+        apply_with_plan_refresh(&app, &state, UpdateMode::Automatic).await;
+    }
     state.snapshot()
 }
 
@@ -649,7 +675,7 @@ pub fn update_status(state: tauri::State<'_, Arc<UpdateState>>) -> UpdateView {
     state.snapshot()
 }
 
-/// 切换更新渠道：写入设置（重启后仍生效），重建引擎，并丢弃上一渠道的检查结果。
+/// 切换更新渠道：写入设置（重启后仍生效）；已接入更新时重建引擎并丢弃上一渠道检查结果。
 #[tauri::command]
 pub fn update_set_channel(channel: String, app: AppHandle) -> Result<UpdateView, String> {
     if channel != "dev" && channel != "stable" {
@@ -657,31 +683,34 @@ pub fn update_set_channel(channel: String, app: AppHandle) -> Result<UpdateView,
     }
     let updates = state(&app);
     let Some(_guard) = BusyGuard::acquire(&updates) else { return Err("正在处理更新，请稍后切换渠道".into()); };
-    if matches!(updates.snapshot().phase, Phase::Applying | Phase::Applied) {
+    let snapshot = updates.snapshot();
+    if matches!(snapshot.phase, Phase::Applying | Phase::Applied) {
         return Err("更新已交接给安装器，请重启后切换渠道".into());
-    }
-    // 本地构建未接入更新：不允许切渠道，避免界面显示一个无效渠道。
-    if !updates.snapshot().enabled {
-        return Err(updates.snapshot().message.unwrap_or_else(|| "此构建未接入更新".into()));
     }
     let Some(shared) = app.try_state::<Shared>() else {
         return Err("设置状态未就绪".into());
     };
     {
         let mut m = shared.model.lock().map_err(|_| "状态锁异常")?;
+        if !m.settings["update"].is_object() {
+            m.settings["update"] = json!({});
+        }
         m.settings["update"]["channel"] = json!(channel);
         crate::domain::atomic_json(&shared.home.join("settings.json"), &m.settings)?;
     }
     updates.switch_channel(&channel);
     updates.paused_after_rollback.store(false, Ordering::SeqCst);
+    let was_enabled = snapshot.enabled;
     let view = updates.update(&app, |view| {
         view.channel = channel;
-        view.phase = Phase::Idle;
-        view.available = None;
-        view.progress = None;
-        view.manual_url = None;
-        view.message = None;
-        view.checked_at = None;
+        if was_enabled {
+            view.phase = Phase::Idle;
+            view.available = None;
+            view.progress = None;
+            view.manual_url = None;
+            view.message = None;
+            view.checked_at = None;
+        }
     });
     Ok(view)
 }
@@ -748,22 +777,40 @@ mod tests {
     }
 
     #[test]
+    fn disabled_reason_allows_local_build_with_code_zero() {
+        assert!(disabled_reason_for("", None, None).unwrap().contains("未接入更新"));
+        assert!(disabled_reason_for("{}", Some(0), Some("local")).unwrap().contains("未接入更新"));
+        #[cfg(windows)]
+        assert_eq!(disabled_reason_for("{\"schema\":\"relkit.runtime-bootstrap/2\"}", Some(0), Some("stable")), None);
+    }
+
+    #[test]
     fn automatic_follow_retries_only_a_downloaded_update_between_checks() {
-        assert_eq!(next_step(Phase::Idle, Trigger::Scheduled, false), Some(Step::Check));
-        assert_eq!(next_step(Phase::Idle, Trigger::Manual, false), Some(Step::Check));
-        assert_eq!(next_step(Phase::Downloaded, Trigger::IdlePoll, false), Some(Step::Install));
-        assert_eq!(next_step(Phase::Downloaded, Trigger::Manual, false), Some(Step::Install));
-        assert_eq!(next_step(Phase::Error, Trigger::IdlePoll, false), None);
+        assert_eq!(next_step(Phase::Idle, Trigger::Scheduled, false, true), Some(Step::Check));
+        assert_eq!(next_step(Phase::Idle, Trigger::Manual, false, true), Some(Step::Check));
+        assert_eq!(next_step(Phase::Downloaded, Trigger::IdlePoll, false, true), Some(Step::Install));
+        assert_eq!(next_step(Phase::Downloaded, Trigger::Manual, false, true), Some(Step::Install));
+        assert_eq!(next_step(Phase::Error, Trigger::IdlePoll, false, true), None);
         for phase in [Phase::Disabled, Phase::Applying, Phase::Applied] {
-            assert_eq!(next_step(phase, Trigger::Manual, false), None);
-            assert_eq!(next_step(phase, Trigger::Scheduled, false), None);
+            assert_eq!(next_step(phase, Trigger::Manual, false, true), None);
+            assert_eq!(next_step(phase, Trigger::Scheduled, false, true), None);
         }
     }
 
     #[test]
+    fn local_build_only_checks_on_manual_and_never_auto_installs() {
+        assert_eq!(next_step(Phase::Idle, Trigger::Scheduled, false, false), None);
+        assert_eq!(next_step(Phase::Idle, Trigger::IdlePoll, false, false), None);
+        assert_eq!(next_step(Phase::Downloaded, Trigger::IdlePoll, false, false), None);
+        assert_eq!(next_step(Phase::Downloaded, Trigger::Scheduled, false, false), None);
+        assert_eq!(next_step(Phase::Idle, Trigger::Manual, false, false), Some(Step::Check));
+        assert_eq!(next_step(Phase::Downloaded, Trigger::Manual, false, false), Some(Step::Check));
+    }
+
+    #[test]
     fn rollback_pauses_automatic_checks_without_blocking_manual_recovery() {
-        assert_eq!(next_step(Phase::Error, Trigger::Scheduled, true), None);
-        assert_eq!(next_step(Phase::Error, Trigger::Manual, true), Some(Step::Check));
+        assert_eq!(next_step(Phase::Error, Trigger::Scheduled, true, true), None);
+        assert_eq!(next_step(Phase::Error, Trigger::Manual, true, true), Some(Step::Check));
     }
 
     #[test]
@@ -786,14 +833,21 @@ mod tests {
     }
 
     #[test]
-    fn default_channel_is_one_of_the_three() {
-        assert!(matches!(default_channel().as_str(), "dev" | "stable" | "local"));
+    fn normalize_channel_migrates_legacy_local_to_valid_channel() {
+        assert_eq!(normalize_channel(Some("dev")), "dev");
+        assert_eq!(normalize_channel(Some("stable")), "stable");
+        assert_eq!(normalize_channel(Some("local")), default_channel());
+        assert_eq!(normalize_channel(None), default_channel());
+        assert!(matches!(default_channel().as_str(), "dev" | "stable"));
     }
 
     #[test]
     fn menu_text_follows_phase() {
         assert_eq!(menu_text(&view(Phase::Available)), "有可用更新 v0.1.2+2");
         assert_eq!(menu_text(&view(Phase::Downloaded)), "v0.1.2+2 已下载，空闲后自动安装");
+        let mut local_downloaded = view(Phase::Downloaded);
+        local_downloaded.current_code = 0;
+        assert_eq!(menu_text(&local_downloaded), "v0.1.2+2 已下载，点击安装更新");
         assert_eq!(menu_text(&view(Phase::UpToDate)), MENU_IDLE_TEXT);
     }
 }

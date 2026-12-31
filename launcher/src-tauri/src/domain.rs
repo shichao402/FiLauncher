@@ -479,7 +479,7 @@ fn default_update_channel() -> String {
     #[cfg(feature = "desktop")]
     { crate::updater::default_channel() }
     #[cfg(not(feature = "desktop"))]
-    { "local".to_owned() }
+    { if cfg!(dev_flavor) { "dev".to_owned() } else { "stable".to_owned() } }
 }
 fn normalize_palette_setting(value: &mut Value) {
     #[cfg(feature = "desktop")]
@@ -757,13 +757,21 @@ pub(crate) fn normalize_settings(value: &mut Value) {
         normalize_palette_setting(&mut value["palette"]);
         crate::skills::normalize(&mut value["skills"]);
     }
-    // 旧设置没有更新渠道：补成构建时的渠道（dev/stable），本地构建为 local。
+    // 旧设置没有更新渠道或残留历史 "local"：统一规整为 dev / stable（缺省取构建渠道）。
+    if value.is_object() {
+        if !value["update"].is_object() {
+            value["update"] = json!({});
+        }
+        if !matches!(value["update"]["channel"].as_str(), Some("dev" | "stable")) {
+            value["update"]["channel"] = json!(default_update_channel());
+        }
+    }
 }
 pub(crate) fn validate_settings(value: &Value) -> Result<(), String> {
     if !value["runtime"].is_object() || !value["appearance"].is_object() { return Err("设置结构不合法".into()); }
     if !value["launch"]["allowLinks"].is_boolean() { return Err("工程路径选项不合法".into()); }
-    if !matches!(value["update"]["channel"].as_str(), Some("dev" | "stable" | "local")) {
-        return Err("更新渠道不合法".into());
+    if !matches!(value["update"]["channel"].as_str(), Some("dev" | "stable")) {
+        return Err("更新渠道不合法（仅支持 dev 或 stable）".into());
     }
     if !value["occupancy"]["graceMinutes"].as_u64().is_some_and(|m| (1..=1440).contains(&m)) {
         return Err("空闲宽限期需为 1–1440 分钟的整数".into());
@@ -5364,9 +5372,24 @@ mod tests {
     #[test] fn no_arbitrary_app_or_script() { let mut s=settings(json!([])); s["apps"][0]["id"]=json!("../shell"); assert!(validate_settings(&s).is_err()); }
     #[test] fn defaults_carry_update_channel() {
         let s = defaults(Path::new("D:/tools"));
-        assert!(matches!(s["update"]["channel"].as_str(), Some("dev" | "stable" | "local")));
+        assert!(matches!(s["update"]["channel"].as_str(), Some("dev" | "stable")));
         assert_eq!(s["apps"], json!([]), "首次启动不再预置旧硬编码内置应用，统一由工具源管理");
         assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test] fn normalize_settings_migrates_legacy_or_missing_update_channel() {
+        let mut legacy = defaults(Path::new("D:/tools"));
+        legacy["update"] = json!({"channel": "local"});
+        assert!(validate_settings(&legacy).is_err());
+        normalize_settings(&mut legacy);
+        assert!(matches!(legacy["update"]["channel"].as_str(), Some("dev" | "stable")));
+        assert!(validate_settings(&legacy).is_ok());
+
+        let mut missing = defaults(Path::new("D:/tools"));
+        missing.as_object_mut().unwrap().remove("update");
+        normalize_settings(&mut missing);
+        assert!(matches!(missing["update"]["channel"].as_str(), Some("dev" | "stable")));
+        assert!(validate_settings(&missing).is_ok());
     }
 
     #[test] fn roots_normalized_across_platforms() {

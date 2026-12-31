@@ -33,11 +33,12 @@ it('explains PATH commands and empty commands',()=>{
 });
 describe('update view',()=>{
   const next={planId:'p',version:'0.1.2+2',code:2,mandatory:false,releaseNotes:'',releaseNotesUrl:''};
-  const view=(patch:Partial<UpdateView>):UpdateView=>({...previewUpdate,enabled:true,channel:'stable',message:null,...patch});
+  const view=(patch:Partial<UpdateView>):UpdateView=>({...previewUpdate,enabled:true,channel:'stable',currentCode:1,message:null,...patch});
   it('formats bytes',()=>{expect(formatBytes(0)).toBe('0 B');expect(formatBytes(1536)).toBe('1.5 KB');expect(formatBytes(5*1024*1024)).toBe('5.0 MB');});
   it('explains disabled builds',()=>expect(updateSummary(previewUpdate)).toContain('不接入更新'));
   it('shows download progress',()=>expect(updateSummary(view({phase:'downloading',available:next,progress:{received:512,total:1024,bytesPerSecond:0}}))).toBe('正在下载 512 B / 1.0 KB（50%）'));
   it('explains that a downloaded update installs and restarts automatically when idle',()=>expect(updateSummary(view({phase:'downloaded',available:next}))).toContain('空闲后会自动安装并重启'));
+  it('explains that local builds require manual install after download',()=>expect(updateSummary(view({phase:'downloaded',currentCode:0,available:next}))).toContain('本地构建不会自动覆盖'));
   it('marks mandatory updates',()=>expect(updateSummary(view({phase:'available',available:{...next,mandatory:true}}))).toBe('发现新版本 v0.1.2+2（必须更新）。'));
   it('treats engine calls as busy',()=>{expect(updateBusy(view({phase:'checking'}))).toBe(true);expect(updateBusy(view({phase:'downloaded'}))).toBe(false);});
 });
