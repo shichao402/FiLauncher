@@ -1057,9 +1057,20 @@ fn on_error_action(rule: &Value) -> &str {
 /// 通用单目标多步骤工具链流水线：工程卡片、快速启动与定时任务三路共用。
 /// 每步独立申请/释放并发配额并统一走 `run_guarded_step`（乐观执行 / RmGetList 句柄归因 / lockPolicy 自愈），
 /// 支持步骤级 `onError`（throw / ignore / retry / recover）与失败后 `resumeFromStep` 断点续跑。
-fn active_occupied_slot_ids(projects: &[Value], sessions: &crate::occupancy::Board) -> Vec<String> {
+fn active_occupied_slot_ids(
+    projects: &[Value],
+    sessions: &crate::occupancy::Board,
+    pool_root: &str,
+) -> Vec<String> {
+    let target_root = crate::domain::normalize_root(pool_root).to_ascii_lowercase();
     let mut ids = Vec::new();
     for p in projects {
+        if !target_root.is_empty() {
+            let p_root = crate::domain::normalize_root(p["poolRoot"].as_str().unwrap_or("")).to_ascii_lowercase();
+            if p_root != target_root {
+                continue;
+            }
+        }
         let pid = p["id"].as_str().unwrap_or("");
         let is_active = sessions.get(pid).is_some_and(|e| e.state == "active");
         let is_claimed = p["claim"].is_object();
@@ -1252,10 +1263,21 @@ fn execute_pipeline(
                 None
             };
             if !canceled_midway {
+                let target_pool_norm = crate::domain::normalize_root(pool_root_str).to_ascii_lowercase();
                 let occupied_slot_ids = state
                     .model
                     .lock()
-                    .map(|m| active_occupied_slot_ids(&m.projects, &m.sessions))
+                    .map(|m| {
+                        let hydrated: Vec<Value> = m.projects
+                            .iter()
+                            .filter(|p| {
+                                crate::domain::normalize_root(p["poolRoot"].as_str().unwrap_or(""))
+                                    .to_ascii_lowercase() == target_pool_norm
+                            })
+                            .map(|p| crate::domain::hydrate_project_with(&m, p, false))
+                            .collect();
+                        active_occupied_slot_ids(&hydrated, &m.sessions, pool_root_str)
+                    })
                     .unwrap_or_default();
                 let begin_req = json!({
                     "action": "vhdx-base-maintain-begin",
@@ -2295,13 +2317,18 @@ mod tests {
         assert!(should_notify("update"));
         assert!(should_notify("tool"));
     }
-    #[test] fn active_occupied_slot_ids_reads_inspection_slot_id() {
+    #[test] fn active_occupied_slot_ids_reads_inspection_slot_id_scoped_to_pool() {
         let projects = vec![
-            json!({"id": "p1", "inspection": {"slotId": "s01"}}),
-            json!({"id": "p2", "inspection": {"slot": "s02"}}),
-            json!({"id": "p3", "slotId": "s03"}),
-            json!({"id": "p4", "inspection": {"slotId": "s04"}}),
-            json!({"id": "p5", "inspection": {"slotId": "s01"}}),
+            json!({"id": "p1", "poolRoot": "D:/workspace/OSG-Pool-Full", "inspection": {"slotId": "s01"}}),
+            json!({"id": "p2", "poolRoot": "D:\\workspace\\OSG-Pool-Full\\", "inspection": {"slot": "s02"}}),
+            json!({"id": "p3", "poolRoot": "D:/workspace/OSG-Pool-Full", "slotId": "s03"}),
+            json!({"id": "p4", "poolRoot": "D:/workspace/OSG-Pool-Full", "inspection": {"slotId": "s04"}}),
+            json!({"id": "p5", "poolRoot": "D:/workspace/OSG-Pool-Full", "inspection": {"slotId": "s01"}}),
+            json!({"id": "p-claimed", "poolRoot": "D:/workspace/OSG-Pool-Full", "claim": {"summary": "busy"}, "inspection": {"slotId": "s08"}}),
+            json!({"id": "p-pinned", "poolRoot": "D:/workspace/OSG-Pool-Full", "pinnedSlot": true, "inspection": {"slotId": "s09"}}),
+            // 不同工程池的同名槽位（如 Lite 池的 s05/s06）绝不能污染 Full 池占用清单
+            json!({"id": "lite-active", "poolRoot": "D:/workspace/OSG-Pool-Lite", "inspection": {"slotId": "s05"}}),
+            json!({"id": "lite-pinned", "poolRoot": "D:/workspace/OSG-Pool-Lite", "pinnedSlot": true, "inspection": {"slotId": "s06"}}),
         ];
         let sessions = crate::occupancy::Board::from([
             ("p1".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
@@ -2309,7 +2336,15 @@ mod tests {
             ("p3".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
             ("p4".to_owned(), crate::occupancy::Entry { state: "idle".into(), ..Default::default() }),
             ("p5".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
+            ("lite-active".to_owned(), crate::occupancy::Entry { state: "active".into(), ..Default::default() }),
         ]);
-        assert_eq!(active_occupied_slot_ids(&projects, &sessions), vec!["s01", "s02", "s03"]);
+        assert_eq!(
+            active_occupied_slot_ids(&projects, &sessions, "D:/workspace/OSG-Pool-Full"),
+            vec!["s01", "s02", "s03", "s08", "s09"]
+        );
+        assert_eq!(
+            active_occupied_slot_ids(&projects, &sessions, "D:/workspace/OSG-Pool-Lite"),
+            vec!["s05", "s06"]
+        );
     }
 }
